@@ -1,9 +1,5 @@
 # Xiaolan-CDN
 
-## 文档
-
-[https://xiaolan2333.github.io](https://xiaolan2333.github.io)
-
 ## 各存储库：
 
 ### Xiaolan-CDN-System
@@ -11,12 +7,6 @@
 Gitee：[https://gitee.com/Xiaolan23333/Xiaolan-CDN-System](https://gitee.com/Xiaolan23333/Xiaolan-CDN-System)
 
 GitHub：[https://github.com/Xiaolan2333/Xiaolan-CDN-System](https://github.com/Xiaolan2333/Xiaolan-CDN-System)
-
-### Xiaolan-CDN-Web
-
-Gitee：[https://gitee.com/Xiaolan23333/Xiaolan-CDN-Web](https://gitee.com/Xiaolan23333/Xiaolan-CDN-Web)
-
-GitHub：[https://github.com/Xiaolan2333/Xiaolan-CDN-Web](https://github.com/Xiaolan2333/Xiaolan-CDN-Web)
 
 ### Xiaolan-CDN-Node
 
