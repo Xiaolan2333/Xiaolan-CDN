@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title><!--BRAND_TEXT--> - DNS 容灾</title>
+  <link rel="icon" href="/admin/favicon.ico?v=<!--FAVICON_VERSION-->">
+  <link rel="stylesheet" href="/admin/css/common.css">
+  <link rel="stylesheet" href="/admin/css/dns-failover.css">
+</head>
+<body data-page="dns-failover">
+  <header class="topbar">
+    <div class="brand"><a href="/admin/overview.html"><!--BRAND_TEXT--></a> <!--BRAND_BADGE--></div>
+    <div class="top-actions">
+      <span id="user-info" class="status">未登录</span>
+      <button id="btn-pwd" class="btn">改密</button>
+      <button id="btn-logout" class="btn">退出</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <nav class="sidebar" id="nav">
+      <a href="/admin/overview.html" data-page="overview">概览</a>
+      <a href="/admin/domains.html" data-page="domains">站点管理</a>
+      <a href="/admin/cache-ops.html" data-page="cache-ops">刷新与预热</a>
+      <a href="/admin/cert-ca.html" data-page="cert-ca">证书与 CA</a>
+      <a href="/admin/stats.html" data-page="stats">统计报表</a>
+      <a href="/admin/logs.html" data-page="logs">访问日志</a>
+      <a href="/admin/plans.html" data-page="plans">套餐与订单</a>
+      <a href="/admin/dns-failover.html" data-page="dns-failover" class="admin-only">DNS 容灾</a>
+      <a href="/admin/nodes.html" data-page="nodes" class="admin-only">节点控制</a>
+      <a href="/admin/users.html" data-page="users" class="admin-only">用户管理</a>
+      <a href="/admin/settings.html" data-page="settings" class="admin-only">系统设置</a>
+      <a href="/admin/about.html" data-page="about" class="admin-only">关于系统</a>
+    </nav>
+    <main id="main"><div id="dns-failover-content"><div class="loading">正在加载…</div></div></main>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <div id="login-overlay" class="login-overlay" style="display:none">
+    <form id="login-form" class="login-card">
+      <h1><!--BRAND_TEXT-->登录</h1>
+      <div class="sub">使用账号与密码登录，管理员可管理全部站点</div>
+      <div class="field"><label>账号</label><input id="login-user" autocomplete="username" required></div>
+      <div class="field"><label>密码</label><input id="login-pass" type="password" autocomplete="current-password" required></div>
+      <button class="btn primary" type="submit">登录</button>
+      <div id="login-error" class="error" style="display:none"></div>
+    </form>
+  </div>
+
+  <div id="pwd-overlay" class="login-overlay" style="display:none">
+    <form id="pwd-form" class="login-card">
+      <h1>修改密码</h1>
+      <div class="field"><label>原密码</label><input id="pwd-old" type="password" required></div>
+      <div class="field"><label>新密码（至少 6 位）</label><input id="pwd-new" type="password" required></div>
+      <button class="btn primary" type="submit">保存</button>
+      <button class="btn" type="button" id="pwd-cancel">取消</button>
+    </form>
+  </div>
+
+  <div id="dns-config-modal" class="login-overlay" style="display:none">
+    <div class="modal-card" style="width:min(760px,96vw)">
+      <div class="modal-head"><div class="modal-title" id="dc-title">新增 DNS 容灾</div><button class="btn sm" type="button" id="dc-close">关闭</button></div>
+      <div class="modal-body"><form id="dc-form" class="dns-form">
+        <div class="form-row">
+          <div class="field"><label>配置名称</label><input id="dc-name" required></div>
+          <div class="field"><label>启用</label><select id="dc-enabled"><option value="1">开启</option><option value="0">关闭</option></select></div>
+        </div>
+        <div class="field"><label>华为云域名（先拉取，再选择二级域名）</label>
+          <div class="zone-picker"><select id="dc-zone"></select><button class="btn sm" type="button" id="dc-pull">拉取</button></div>
+        </div>
+        <div class="field"><label>解析记录集</label>
+          <div class="zone-picker"><select id="dc-recordset"></select><button class="btn sm" type="button" id="dc-load-recordsets">加载记录</button></div>
+        </div>
+        <div class="form-row">
+          <div class="field"><label>检测方式</label><select id="dc-method"><option>TCPING</option><option>ICMP</option><option>HTTP</option></select></div>
+          <div class="field"><label>检测目标</label><input id="dc-target" placeholder="IP 或域名" required></div>
+          <div class="field" id="dc-port-field"><label>端口</label><input id="dc-port" type="number" min="1" max="65535" value="80"></div>
+          <div class="field" id="dc-path-field"><label>HTTP 路径</label><input id="dc-path" value="/"></div>
+        </div>
+        <div class="form-row">
+          <div class="field"><label>超时时间（毫秒）</label><input id="dc-timeout" type="number" min="100" max="60000" value="1000" required></div>
+          <div class="field"><label>检测间隔（秒）</label><input id="dc-interval" type="number" min="1" max="3600" value="10" required></div>
+          <div class="field"><label>失败切换阈值</label><input id="dc-fail" type="number" min="1" max="100" value="3" required></div>
+          <div class="field"><label>采样次数</label><input id="dc-samples" type="number" min="1" max="20" value="3" required></div>
+        </div>
+        <div class="form-row">
+          <div class="field"><label>丢包率触发阈值（%）</label><input id="dc-trigger" type="number" min="0" max="100" step="0.01" value="50" required></div>
+          <div class="field"><label>丢包率恢复阈值（%）</label><input id="dc-recover" type="number" min="0" max="100" step="0.01" value="10" required></div>
+          <div class="field"><label>恢复确认次数</label><input id="dc-confirm" type="number" min="1" max="20" value="2" required></div>
+        </div>
+        <div class="form-row">
+          <div class="field"><label>切换方式</label><select id="dc-switch"><option value="pause">暂停解析</option><option value="backup">切换至备用解析</option></select></div>
+          <div class="field" id="dc-backup-wrap"><label>备用解析对象</label><select id="dc-backup"></select></div>
+        </div>
+        <button class="btn primary" type="submit">保存配置</button>
+      </form></div>
+    </div>
+  </div>
+
+  <div id="dns-backup-modal" class="login-overlay" style="display:none">
+    <div class="modal-card" style="width:min(520px,94vw)">
+      <div class="modal-head"><div class="modal-title">新增备用解析目标</div><button class="btn sm" type="button" id="db-close">关闭</button></div>
+      <div class="modal-body"><form id="db-form" class="form-row">
+        <div class="field"><label>名称</label><input id="db-name" required></div>
+        <div class="field"><label>记录类型</label><select id="db-type"><option>A</option><option>CNAME</option><option>AAAA</option></select></div>
+        <div class="field"><label>解析目标</label><input id="db-value" placeholder="1.2.3.4 或 backup.example.com" required></div>
+        <button class="btn primary" type="submit">保存</button>
+      </form></div>
+    </div>
+  </div>
+
+  <script src="/admin/js/core.js"></script>
+  <script src="/admin/js/dns-failover.js"></script>
+</body>
+</html>

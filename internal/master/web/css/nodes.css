@@ -1,0 +1,4 @@
+#nodes-content .panel { margin-bottom: 14px; }
+#nodes-content .node-token { max-width: 220px; overflow: hidden; text-overflow: ellipsis; color: var(--accent); }
+#nodes-content tbody tr { animation: rowIn .25s ease both; }
+#nodes-content .check { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }

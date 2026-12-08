@@ -1,0 +1,7 @@
+{
+  "id": "${NODE_ID}",
+  "port": "80",
+  "https_port": "443",
+  "admin_port": "${NODE_PORT}",
+  "token": "${NODE_TOKEN}"
+}

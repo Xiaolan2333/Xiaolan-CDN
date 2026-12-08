@@ -1,0 +1,448 @@
+package node
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/Xiaolan2333/Xiaolan-CDN/internal/config"
+	"github.com/Xiaolan2333/Xiaolan-CDN/internal/model"
+)
+
+// newOriginRouteHandler 构造一个带分路径回源规则的节点：
+// 主源站返回 "main-content"，分路径源站返回 "route-content"。
+func newOriginRouteHandler(t *testing.T, insecure bool, routeOrigin string, pattern string) (*Handler, *httptest.Server, *httptest.Server) {
+	t.Helper()
+	main := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("main-content"))
+	}))
+	route := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("route-content:" + r.URL.Path))
+	}))
+	if routeOrigin == "" {
+		routeOrigin = route.URL
+	}
+
+	tmp := t.TempDir()
+	logger := log.New(io.Discard, "", 0)
+	cache, err := NewCache(tmp+string(os.PathSeparator)+"cache", 1<<20, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configs := NewConfigClient("test-node", "test-token-01", logger)
+	st := model.DefaultDomainSettings()
+	st.OriginInsecure = insecure
+	configs.store(&model.Snapshot{
+		Version: 1,
+		Domains: []model.DomainConfig{{
+			ID: 1, Name: "static.test", Origin: main.URL, DefaultTTL: 60,
+			OriginRoutes: []model.OriginRoute{{
+				ID: 1, DomainID: 1, PathPattern: pattern, Origin: routeOrigin, Enabled: true,
+			}},
+			Settings: st,
+		}},
+	})
+	h := NewHandler(config.Node{
+		DataDir: tmp, MaxObjectMB: 1, OriginTimeoutSec: 5, StaleWhileRevalidateSec: 3600,
+	}, "test-node", cache, configs, &Stats{}, logger)
+	return h, main, route
+}
+
+func get(t *testing.T, h *Handler, target string) (int, string) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, target, nil))
+	return rec.Code, rec.Body.String()
+}
+
+// TestOriginRouteHTTPSInsecure 分路径回源使用 HTTPS 源站时，
+// 域名的「HTTPS 回源忽略证书」必须同样生效。
+func TestOriginRouteHTTPSInsecure(t *testing.T) {
+	h, main, route := newOriginRouteHandler(t, true, "", "/api")
+	defer main.Close()
+	defer route.Close()
+
+	code, body := get(t, h, "http://static.test/api/users")
+	if code != http.StatusOK || !strings.Contains(body, "route-content") {
+		t.Fatalf("分路径 HTTPS 回源应忽略证书并命中分路径源站: code=%d body=%q", code, body)
+	}
+
+	// 未命中规则的路径走主源站。
+	code, body = get(t, h, "http://static.test/index.html")
+	if code != http.StatusOK || !strings.Contains(body, "main-content") {
+		t.Fatalf("未命中规则的路径应回主源站: code=%d body=%q", code, body)
+	}
+}
+
+// TestOriginRouteHTTPSVerifyFails 忽略证书关闭时，自签 HTTPS 源站必须失败
+// （证明上面的开关确实参与分路径回源的 TLS 校验）。
+func TestOriginRouteHTTPSVerifyFails(t *testing.T) {
+	h, main, route := newOriginRouteHandler(t, false, "", "/api")
+	defer main.Close()
+	defer route.Close()
+
+	code, _ := get(t, h, "http://static.test/api/users")
+	if code == http.StatusOK {
+		t.Fatal("未开启忽略证书时，自签 HTTPS 源站不应回源成功")
+	}
+}
+
+// TestOriginRouteMatches 常见路径匹配写法的行为。
+func TestOriginRouteMatches(t *testing.T) {
+	cases := []struct {
+		pattern, path string
+		want          bool
+	}{
+		{"/api", "/api", true},
+		{"/api", "/api/x", true},
+		{"/api", "/apiX", false},
+		{"/api/", "/api/x", true},
+		{"/api/", "/api", true},
+		{"/", "/", true},
+		{"/", "/x", true},
+		// 兼容 glob 习惯写法："/api/*" 与 "/api" 等价（前缀匹配）。
+		{"/api/*", "/api/x", true},
+		{"/api/*", "/api", true},
+		{"/api/*", "/apix", false},
+		{"regex:^/api", "/api/x", true},
+		{"regex:^/api", "/xapi", false},
+	}
+	for _, c := range cases {
+		if got := originRouteMatches(c.pattern, c.path); got != c.want {
+			t.Errorf("originRouteMatches(%q, %q)=%v, want %v", c.pattern, c.path, got, c.want)
+		}
+	}
+}
+
+// TestPrefetchFollowsOriginRoutesAndInsecure 预热必须与正常回源同语义：
+// 分路径回源规则与「HTTPS 回源忽略证书」都要生效。
+func TestPrefetchFollowsOriginRoutesAndInsecure(t *testing.T) {
+	routePaths := make(chan string, 8)
+	tlsRoute := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case routePaths <- r.URL.Path:
+		default:
+		}
+		_, _ = w.Write([]byte("route-content:" + r.URL.Path))
+	}))
+	main := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("main-content"))
+	}))
+	defer tlsRoute.Close()
+	defer main.Close()
+
+	tmp := t.TempDir()
+	logger := log.New(io.Discard, "", 0)
+	cache, err := NewCache(tmp+string(os.PathSeparator)+"cache", 1<<20, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configs := NewConfigClient("test-node", "test-token-01", logger)
+	st := model.DefaultDomainSettings()
+	st.OriginInsecure = true
+	configs.store(&model.Snapshot{
+		Version: 1,
+		Domains: []model.DomainConfig{{
+			ID: 7, Name: "static.test", Origin: main.URL, DefaultTTL: 60,
+			OriginRoutes: []model.OriginRoute{{
+				ID: 1, DomainID: 7, PathPattern: "/api", Origin: tlsRoute.URL, Enabled: true,
+			}},
+			Settings: st,
+		}},
+	})
+	admin := NewAdminHandler(config.Node{Token: "test-token-01", DataDir: tmp, MaxObjectMB: 1},
+		"test-node", cache, configs, &Stats{}, nil, nil, logger)
+
+	raw, err := json.Marshal(map[string]any{"domain": "static.test", "paths": []string{"/api/users", "/other"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/prefetch", bytes.NewReader(raw))
+	req.Header.Set("X-Node-Token", "test-token-01")
+	rec := httptest.NewRecorder()
+	admin.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("预热应成功: %d %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"cached":2`) {
+		t.Fatalf("两个路径都应预热成功: %s", rec.Body.String())
+	}
+	// /api/users 必须真的走了 HTTPS 分路径源站（否则收不到请求记录）。
+	select {
+	case p := <-routePaths:
+		if p != "/api/users" {
+			t.Fatalf("分路径预热应打到分路径源站: %s", p)
+		}
+	default:
+		t.Fatal("分路径源站未收到预热请求")
+	}
+	// 缓存里应存在预热结果。
+	if _, ok := cache.Get("7", cacheKeyFor(st, "/api/users")); !ok {
+		t.Fatal("分路径路径应被预热进缓存")
+	}
+	if _, ok := cache.Get("7", cacheKeyFor(st, "/other")); !ok {
+		t.Fatal("主源站路径应被预热进缓存")
+	}
+}
+
+// TestPrefetchInsecureOffFailsOnSelfSigned 忽略证书关闭时，自签 HTTPS 源站
+// 的预热应失败（不进缓存），证明开关在预热路径同样生效。
+func TestPrefetchInsecureOffFailsOnSelfSigned(t *testing.T) {
+	tlsRoute := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("route-content"))
+	}))
+	defer tlsRoute.Close()
+
+	tmp := t.TempDir()
+	logger := log.New(io.Discard, "", 0)
+	cache, err := NewCache(tmp+string(os.PathSeparator)+"cache", 1<<20, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configs := NewConfigClient("test-node", "test-token-01", logger)
+	st := model.DefaultDomainSettings()
+	st.OriginInsecure = false
+	configs.store(&model.Snapshot{
+		Version: 1,
+		Domains: []model.DomainConfig{{
+			ID: 8, Name: "secure.test", Origin: tlsRoute.URL, DefaultTTL: 60, Settings: st,
+		}},
+	})
+	admin := NewAdminHandler(config.Node{Token: "test-token-01", DataDir: tmp, MaxObjectMB: 1},
+		"test-node", cache, configs, &Stats{}, nil, nil, logger)
+
+	raw, _ := json.Marshal(map[string]any{"domain": "secure.test", "paths": []string{"/x"}})
+	req := httptest.NewRequest(http.MethodPost, "/prefetch", bytes.NewReader(raw))
+	req.Header.Set("X-Node-Token", "test-token-01")
+	rec := httptest.NewRecorder()
+	admin.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("预热接口应正常返回: %d", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), `"cached":1`) {
+		t.Fatalf("忽略证书关闭时自签 HTTPS 源站不应预热成功: %s", rec.Body.String())
+	}
+	if _, ok := cache.Get("8", cacheKeyFor(st, "/x")); ok {
+		t.Fatal("不应把失败的预热写进缓存")
+	}
+}
+
+// TestOriginSNIIsolatedPerHostRewrite 回归：同一回源地址、不同 Host 重写的
+// 两个站点，各自的请求必须用各自 SNI 建立的 TLS 连接。
+// Go 连接池键不含 SNI，若共用 transport 会把第二个请求复用到
+// 第一个 SNI 的连接上（发往源站错误的虚拟主机）。
+func TestOriginSNIIsolatedPerHostRewrite(t *testing.T) {
+	sniSeen := make(chan string, 8)
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil {
+			select {
+			case sniSeen <- r.TLS.ServerName:
+			default:
+			}
+		}
+		_, _ = w.Write([]byte("tls-content"))
+	}))
+	defer origin.Close()
+
+	tmp := t.TempDir()
+	logger := log.New(io.Discard, "", 0)
+	cache, err := NewCache(tmp+string(os.PathSeparator)+"cache", 1<<20, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configs := NewConfigClient("test-node", "test-token-01", logger)
+	st := model.DefaultDomainSettings()
+	st.OriginInsecure = true
+	configs.store(&model.Snapshot{
+		Version: 1,
+		Domains: []model.DomainConfig{
+			{ID: 1, Name: "one.test", Origin: origin.URL, DefaultTTL: 60,
+				Settings: model.DomainSettings{OriginInsecure: true, HostRewrite: "one.example.com"}},
+			{ID: 2, Name: "two.test", Origin: origin.URL, DefaultTTL: 60,
+				Settings: model.DomainSettings{OriginInsecure: true, HostRewrite: "two.example.com"}},
+		},
+	})
+	h := NewHandler(config.Node{
+		DataDir: tmp, MaxObjectMB: 1, OriginTimeoutSec: 5, StaleWhileRevalidateSec: 3600,
+	}, "test-node", cache, configs, &Stats{}, logger)
+
+	if code, body := get(t, h, "http://one.test/x"); code != http.StatusOK || !strings.Contains(body, "tls-content") {
+		t.Fatalf("站点一应回源成功: code=%d body=%q", code, body)
+	}
+	select {
+	case sni := <-sniSeen:
+		if sni != "one.example.com" {
+			t.Fatalf("站点一的 SNI 应为 one.example.com: %q", sni)
+		}
+	default:
+		t.Fatal("源站未收到站点一的请求")
+	}
+
+	if code, body := get(t, h, "http://two.test/y"); code != http.StatusOK || !strings.Contains(body, "tls-content") {
+		t.Fatalf("站点二应回源成功: code=%d body=%q", code, body)
+	}
+	select {
+	case sni := <-sniSeen:
+		if sni != "two.example.com" {
+			t.Fatalf("站点二的 SNI 必须是 two.example.com（复用站点一连接说明连接池按地址共享了错误 SNI）: %q", sni)
+		}
+	default:
+		t.Fatal("源站未收到站点二的请求")
+	}
+}
+
+// TestOriginSNIFollowsHostRewrite TLS SNI 必须跟随 Host 重写：
+// 回源地址（尤其 IP 直连）与源站证书域名不一致时，strict SNI 源站
+// 在握手阶段就回 handshake_failure，Host 请求头来不及表达。
+func TestOriginSNIFollowsHostRewrite(t *testing.T) {
+	sniSeen := make(chan string, 4)
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil {
+			select {
+			case sniSeen <- r.TLS.ServerName:
+			default:
+			}
+		}
+		_, _ = w.Write([]byte("tls-content"))
+	}))
+	defer origin.Close()
+
+	tmp := t.TempDir()
+	logger := log.New(io.Discard, "", 0)
+	cache, err := NewCache(tmp+string(os.PathSeparator)+"cache", 1<<20, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configs := NewConfigClient("test-node", "test-token-01", logger)
+	st := model.DefaultDomainSettings()
+	st.OriginInsecure = true
+	st.HostRewrite = "rewrite.example.com"
+	configs.store(&model.Snapshot{
+		Version: 1,
+		Domains: []model.DomainConfig{{
+			ID: 1, Name: "static.test", Origin: origin.URL, DefaultTTL: 60, Settings: st,
+		}},
+	})
+	h := NewHandler(config.Node{
+		DataDir: tmp, MaxObjectMB: 1, OriginTimeoutSec: 5, StaleWhileRevalidateSec: 3600,
+	}, "test-node", cache, configs, &Stats{}, logger)
+
+	// 源站地址是 127.0.0.1：默认不会发 SNI，SNI 必须来自 Host 重写。
+	code, body := get(t, h, "http://static.test/x")
+	if code != http.StatusOK || !strings.Contains(body, "tls-content") {
+		t.Fatalf("Host 重写 + 忽略证书应回源成功: code=%d body=%q", code, body)
+	}
+	select {
+	case sni := <-sniSeen:
+		if sni != "rewrite.example.com" {
+			t.Fatalf("TLS SNI 应跟随 Host 重写: %q", sni)
+		}
+	default:
+		t.Fatal("源站未收到请求")
+	}
+}
+
+// TestRefreshBackgroundNoDoublePath 后台刷新必须复用 fetchOrigin 的
+// 统一地址构造：源站地址带路径时不能再叠加一次路径。
+func TestRefreshBackgroundNoDoublePath(t *testing.T) {
+	seen := make(chan string, 4)
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case seen <- r.URL.RequestURI():
+		default:
+		}
+		_, _ = w.Write([]byte("refreshed"))
+	}))
+	defer origin.Close()
+
+	tmp := t.TempDir()
+	logger := log.New(io.Discard, "", 0)
+	cache, err := NewCache(tmp+string(os.PathSeparator)+"cache", 1<<20, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configs := NewConfigClient("test-node", "test-token-01", logger)
+	st := model.DefaultDomainSettings()
+	configs.store(&model.Snapshot{
+		Version: 1,
+		Domains: []model.DomainConfig{{
+			ID: 1, Name: "static.test", Origin: origin.URL + "/base", DefaultTTL: 60, Settings: st,
+		}},
+	})
+	h := NewHandler(config.Node{
+		DataDir: tmp, MaxObjectMB: 1, OriginTimeoutSec: 5, StaleWhileRevalidateSec: 3600,
+	}, "test-node", cache, configs, &Stats{}, logger)
+
+	domain := configs.Snapshot().Domains[0]
+	p := serveParams{st: st, domainName: "static.test", domainID: 1}
+	req := httptest.NewRequest(http.MethodGet, "http://static.test/foo", nil)
+	key := cacheKeyFor(st, "/foo")
+	h.refreshBackground(&domain, "1", key, req, 60, p)
+
+	select {
+	case got := <-seen:
+		if got != "/base/foo" {
+			t.Fatalf("后台刷新应请求 /base/foo，实际 %q（双重路径说明回源地址被二次拼接）", got)
+		}
+	default:
+		t.Fatal("源站未收到刷新请求")
+	}
+	if entry, ok := cache.Get("1", key); !ok {
+		t.Fatal("刷新结果应写入缓存")
+	} else {
+		data, err := os.ReadFile(entry.BodyPath)
+		if err != nil || string(data) != "refreshed" {
+			t.Fatalf("缓存内容异常: %v %q", err, data)
+		}
+	}
+}
+
+// TestOriginRouteOriginWithoutScheme 历史数据可能存了不带协议的分路径回源
+// 地址；节点必须自动补全协议，否则命中该规则的所有路径都会构造 URL 失败（502），
+// 而 "/" 走主源站正常——正是"除了 / 其它都不正常"的成因。
+func TestOriginRouteOriginWithoutScheme(t *testing.T) {
+	main := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("main-content"))
+	}))
+	route := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("route-content:" + r.URL.Path))
+	}))
+	defer main.Close()
+	defer route.Close()
+
+	tmp := t.TempDir()
+	logger := log.New(io.Discard, "", 0)
+	cache, err := NewCache(tmp+string(os.PathSeparator)+"cache", 1<<20, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configs := NewConfigClient("test-node", "test-token-01", logger)
+	st := model.DefaultDomainSettings()
+	st.OriginInsecure = true
+	// 模拟历史脏数据：回源地址不带协议。
+	bareOrigin := strings.TrimPrefix(route.URL, "http://")
+	configs.store(&model.Snapshot{
+		Version: 1,
+		Domains: []model.DomainConfig{{
+			ID: 1, Name: "static.test", Origin: main.URL, DefaultTTL: 60,
+			OriginRoutes: []model.OriginRoute{{
+				ID: 1, DomainID: 1, PathPattern: "/api", Origin: bareOrigin, Enabled: true,
+			}},
+			Settings: st,
+		}},
+	})
+	h := NewHandler(config.Node{
+		DataDir: tmp, MaxObjectMB: 1, OriginTimeoutSec: 5, StaleWhileRevalidateSec: 3600,
+	}, "test-node", cache, configs, &Stats{}, logger)
+
+	code, body := get(t, h, "http://static.test/api/users")
+	if code != http.StatusOK || !strings.Contains(body, "route-content") {
+		t.Fatalf("无协议的分路径回源地址应被补全协议后正常回源: code=%d body=%q", code, body)
+	}
+}

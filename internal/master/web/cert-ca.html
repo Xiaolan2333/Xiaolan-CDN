@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title><!--BRAND_TEXT--> - 证书与 CA</title>
+  <link rel="icon" href="/admin/favicon.ico?v=<!--FAVICON_VERSION-->">
+  <link rel="stylesheet" href="/admin/css/common.css">
+  <link rel="stylesheet" href="/admin/css/cert-ca.css">
+</head>
+<body data-page="cert-ca">
+  <header class="topbar">
+    <div class="brand"><a href="/admin/overview.html"><!--BRAND_TEXT--></a> <!--BRAND_BADGE--></div>
+    <div class="top-actions">
+      <span id="user-info" class="status">未登录</span>
+      <button id="btn-pwd" class="btn">改密</button>
+      <button id="btn-logout" class="btn">退出</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <nav class="sidebar" id="nav">
+      <a href="/admin/overview.html" data-page="overview">概览</a>
+      <a href="/admin/domains.html" data-page="domains">站点管理</a>
+      <a href="/admin/cache-ops.html" data-page="cache-ops">刷新与预热</a>
+      <a href="/admin/cert-ca.html" data-page="cert-ca">证书与 CA</a>
+      <a href="/admin/stats.html" data-page="stats">统计报表</a>
+      <a href="/admin/logs.html" data-page="logs">访问日志</a>
+      <a href="/admin/plans.html" data-page="plans">套餐与订单</a>
+      <a href="/admin/dns-failover.html" data-page="dns-failover" class="admin-only">DNS 容灾</a>
+      <a href="/admin/nodes.html" data-page="nodes" class="admin-only">节点控制</a>
+      <a href="/admin/users.html" data-page="users" class="admin-only">用户管理</a>
+      <a href="/admin/settings.html" data-page="settings" class="admin-only">系统设置</a>
+      <a href="/admin/about.html" data-page="about" class="admin-only">关于系统</a>
+    </nav>
+    <main id="main"><div id="cert-ca-content"><div class="loading">正在加载…</div></div></main>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <div id="login-overlay" class="login-overlay" style="display:none">
+    <form id="login-form" class="login-card">
+      <h1><!--BRAND_TEXT-->登录</h1>
+      <div class="sub">使用账号与密码登录，管理员可管理全部站点</div>
+      <div class="field"><label>账号</label><input id="login-user" autocomplete="username" required></div>
+      <div class="field"><label>密码</label><input id="login-pass" type="password" autocomplete="current-password" required></div>
+      <button class="btn primary" type="submit">登录</button>
+      <div id="login-error" class="error" style="display:none"></div>
+    </form>
+  </div>
+
+  <div id="pwd-overlay" class="login-overlay" style="display:none">
+    <form id="pwd-form" class="login-card">
+      <h1>修改密码</h1>
+      <div class="field"><label>原密码</label><input id="pwd-old" type="password" required></div>
+      <div class="field"><label>新密码（至少 6 位）</label><input id="pwd-new" type="password" required></div>
+      <button class="btn primary" type="submit">保存</button>
+      <button class="btn" type="button" id="pwd-cancel">取消</button>
+    </form>
+  </div>
+
+  <div id="domain-modal" class="login-overlay" style="display:none">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div id="domain-modal-title" class="modal-title">域名设置</div>
+        <button class="btn sm" type="button" id="domain-modal-close">关闭</button>
+      </div>
+      <div id="domain-modal-tabs" class="modal-tabs"></div>
+      <div id="detail-content" class="modal-body"><div class="loading">正在加载…</div></div>
+    </div>
+  </div>
+
+  <div id="domain-create-modal" class="login-overlay" style="display:none">
+    <div class="modal-card" style="width:min(620px,94vw)">
+      <div class="modal-head"><div class="modal-title">新增域名</div><button class="btn sm" type="button" id="domain-create-close">关闭</button></div>
+      <div class="modal-body"><form id="domain-create-form" class="form-row">
+        <div class="field"><label>站点域名 (支持 *.example.com)</label><input id="dc-name" required placeholder="static.example.com"></div>
+        <div class="field"><label>源站 URL</label><input id="dc-origin" required placeholder="http://127.0.0.1:8080"></div>
+        <div class="field"><label>默认 TTL (秒)</label><input id="dc-ttl" type="number" min="0" value="3600"></div>
+        <div class="field"><label>启用</label><select id="dc-enabled"><option value="1">是</option><option value="0">否</option></select></div>
+        <div id="dc-owner-field" class="field"><label>归属用户 ID</label><input id="dc-owner" type="number" min="0" placeholder="0=管理员" value="0"></div>
+        <button class="btn primary" type="submit">创建域名</button>
+      </form></div>
+    </div>
+  </div>
+
+  <div id="node-modal" class="login-overlay" style="display:none">
+    <div class="modal-card" style="width:min(620px,94vw)">
+      <div class="modal-head"><div class="modal-title">添加节点</div><button class="btn sm" type="button" id="node-modal-close">关闭</button></div>
+      <div class="modal-body"><form id="node-add-form" class="form-row">
+        <div class="field"><label>节点 ID</label><input id="na-id" placeholder="留空自动生成"></div>
+        <div class="field"><label>名称</label><input id="na-name"></div>
+        <div class="field"><label>IP</label><input id="na-ip" placeholder="127.0.0.1" required></div>
+        <div class="field"><label>管理端口</label><input id="na-port" placeholder="8080" required></div>
+        <div class="field"><label>令牌（留空自动生成）</label><input id="na-token"></div>
+        <button class="btn primary" type="submit">添加节点</button>
+      </form></div>
+    </div>
+  </div>
+
+  <div id="user-plan-modal" class="login-overlay" style="display:none">
+    <div class="modal-card" style="width:min(520px,94vw)">
+      <div class="modal-head"><div class="modal-title">设置用户套餐</div><button class="btn sm" type="button" id="upm-close">关闭</button></div>
+      <div class="modal-body"><form id="upm-form" class="form-row">
+        <div class="field"><label>套餐</label><select id="upm-plan"></select></div>
+        <div class="field"><label>到期时间</label><input id="upm-expiry" type="datetime-local"></div>
+        <button class="btn primary" type="submit">保存</button>
+      </form></div>
+    </div>
+  </div>
+
+  <div id="user-balance-modal" class="login-overlay" style="display:none">
+    <div class="modal-card" style="width:min(520px,94vw)">
+      <div class="modal-head"><div class="modal-title">设置账号余额</div><button class="btn sm" type="button" id="ubm-close">关闭</button></div>
+      <div class="modal-body"><form id="ubm-form" class="form-row">
+        <div class="field"><label>余额 (元)</label><input id="ubm-balance" type="number" step="0.01" min="0"></div>
+        <div class="field"><label>备注</label><input id="ubm-remark"></div>
+        <button class="btn primary" type="submit">保存</button>
+      </form></div>
+    </div>
+  </div>
+
+  <div id="cert-view-modal" class="login-overlay" style="display:none">
+    <div class="modal-card" style="width:min(760px,94vw)">
+      <div class="modal-head">
+        <div class="modal-title">证书详情</div>
+        <button class="btn sm" type="button" id="cert-view-close">关闭</button>
+      </div>
+      <div id="cert-view-body" class="modal-body"><div class="loading">正在加载…</div></div>
+    </div>
+  </div>
+
+  <script src="/admin/js/core.js"></script>
+  <script src="/admin/js/cert-ca.js"></script>
+</body>
+</html>

@@ -1,0 +1,20 @@
+#logs-content .panel { margin-bottom: 14px; }
+
+/* 日志列较多，允许横向滚动而不是压缩变形。 */
+#logs-content .table-scroll {
+  overflow-x: auto;
+  margin: 0 -18px;
+  padding: 0 18px;
+}
+#logs-content .table-scroll table { min-width: 1180px; }
+#logs-content th { white-space: nowrap; }
+
+#logs-content .ua-cell {
+  max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#logs-content .url-cell {
+  max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#logs-content .url-cell a { color: var(--accent); }
+#logs-content .num { text-align: right; font-variant-numeric: tabular-nums; }
+#logs-content td .tag { font-size: 11px; }

@@ -1,0 +1,36 @@
+#cert-ca-content .panel { margin-bottom: 14px; }
+.eab-field { display: flex; }
+#cert-ca-content .cert-form .cert-grid { display: grid; grid-template-columns: 1fr; gap: 10px; }
+#cert-ca-content .cert-form textarea {
+  width: 100%;
+  box-sizing: border-box;
+  font-family: Consolas, Monaco, monospace;
+  font-size: 12px;
+  resize: vertical;
+}
+#cert-ca-content .cert-form .hint { margin-top: 0; }
+#cert-ca-content .cert-actions { display: flex; align-items: center; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
+#cert-ca-content table td.actions { white-space: nowrap; }
+
+/* ACME 签发过程状态提示 */
+#cert-ca-content .issue-status {
+  margin-top: 10px; padding: 9px 12px; border-radius: var(--radius);
+  font-size: 12px; line-height: 1.6; border: 1px solid var(--border);
+}
+#cert-ca-content .issue-status.info { background: var(--accent-soft); color: var(--accent); border-color: #cfe4f7; }
+#cert-ca-content .issue-status.ok { background: #e6f4ea; color: var(--success); border-color: #cce8d3; }
+#cert-ca-content .issue-status.err { background: #fdeaed; color: var(--danger); border-color: #f3ccd3; }
+#cert-ca-content #rca-issue-btn:disabled { opacity: .6; cursor: progress; }
+
+/* 证书详情弹窗 */
+#cert-view-body .cert-detail { font-size: 13px; }
+#cert-view-body .cert-detail tr + tr th,
+#cert-view-body .cert-detail tr + tr td { border-top: 1px solid var(--border); }
+#cert-view-body textarea.mono {
+  width: 100%;
+  box-sizing: border-box;
+  font-family: Consolas, Monaco, monospace;
+  font-size: 12px;
+  resize: vertical;
+}
+#cert-view-body .cert-actions { display: flex; align-items: center; gap: 10px; margin-top: 10px; flex-wrap: wrap; }

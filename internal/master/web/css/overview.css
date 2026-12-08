@@ -1,0 +1,20 @@
+#overview-content .panel { margin-bottom: 14px; }
+
+/* 最近访问日志列较多，允许横向滚动而不是压缩变形。 */
+#overview-content .table-scroll {
+  overflow-x: auto;
+  margin: 0 -18px;
+  padding: 0 18px;
+}
+#overview-content .table-scroll table { min-width: 1180px; }
+#overview-content th { white-space: nowrap; }
+
+#overview-content .ua-cell {
+  max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#overview-content .url-cell {
+  max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#overview-content .url-cell a { color: var(--accent); }
+#overview-content .num { text-align: right; font-variant-numeric: tabular-nums; }
+#overview-content td .tag { font-size: 11px; }
