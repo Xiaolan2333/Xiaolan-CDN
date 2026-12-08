@@ -39,15 +39,17 @@ type Handler struct {
 	originTimeout time.Duration
 	// originClients 按 TLS 关键参数缓存回源客户端，见 originClient。
 	originCache map[originTLSKey]*http.Client
-	acmeClient  *http.Client
-	rateLimit   *rateLimiter
-	usage       *UsageTracker
-	logs        *LogCollector
-	shield      *shield
-	shieldKey   atomic.Pointer[string] // 最近一次同步的集群盾密钥
-	log         *log.Logger
-	mu          sync.Mutex
-	inflight    map[string]chan struct{}
+	// wsTransports 按 TLS 关键参数缓存 WebSocket 反代 transport，见 wsTransport。
+	wsTransports map[wsTLSKey]*http.Transport
+	acmeClient   *http.Client
+	rateLimit    *rateLimiter
+	usage        *UsageTracker
+	logs         *LogCollector
+	shield       *shield
+	shieldKey    atomic.Pointer[string] // 最近一次同步的集群盾密钥
+	log          *log.Logger
+	mu           sync.Mutex
+	inflight     map[string]chan struct{}
 }
 
 // NewHandler 创建数据面处理器。
@@ -77,6 +79,7 @@ func NewHandler(cfg config.Node, nodeID string, cache *Cache, configs *ConfigCli
 		origin:        noRedirect,
 		originTimeout: timeout,
 		originCache:   map[originTLSKey]*http.Client{},
+		wsTransports:  map[wsTLSKey]*http.Transport{},
 		acmeClient:    &http.Client{Timeout: 10 * time.Second},
 		rateLimit:     newRateLimiter(),
 		shield:        newShield(),
@@ -1168,6 +1171,45 @@ func sniHost(host string) string {
 		return hs
 	}
 	return host
+}
+
+// wsTLSKey 是 WebSocket 反代 transport 的缓存键。
+type wsTLSKey struct {
+	sni      string
+	insecure bool
+}
+
+// wsTransport 为 WebSocket 反代构建专用 transport。
+//
+//   - 只协商 HTTP/1.1：WebSocket 升级（101）是 HTTP/1.1 语义，h2 上无法
+//     完成 Upgrade（Go 不支持 WS over h2），因此不受站点 HTTP2Origin
+//     设置影响，源站协商出 h2 会让反代直接失败；
+//   - TLS SNI 跟随 Host 重写（strict SNI 源站与普通回源语义对齐）；
+//   - 忽略证书跟随站点「HTTPS 回源忽略证书」设置；
+//   - 同键共享连接池，池内 TLS 连接的 SNI 一致。
+func (h *Handler) wsTransport(sni string, insecure bool) *http.Transport {
+	key := wsTLSKey{sni: sni, insecure: insecure}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if t, ok := h.wsTransports[key]; ok {
+		return t
+	}
+	t := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: h.originTimeout,
+		DisableCompression:    true,
+		// WS 升级必须走 HTTP/1.1：非 nil 空 map 关闭 h2 自动协商。
+		TLSNextProto:    map[string]func(string, *cryptoTLS.Conn) http.RoundTripper{},
+		TLSClientConfig: &cryptoTLS.Config{InsecureSkipVerify: insecure},
+	}
+	if sni != "" {
+		t.TLSClientConfig.ServerName = sni
+	}
+	h.wsTransports[key] = t
+	return t
 }
 
 // originClient 返回该请求应使用的回源客户端（按 TLS 关键参数缓存）。

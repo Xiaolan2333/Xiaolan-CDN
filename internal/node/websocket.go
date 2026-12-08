@@ -11,14 +11,25 @@ import (
 )
 
 // serveWebSocket 使用 ReverseProxy 透传 WebSocket 升级连接（Go 原生支持 101 劫持）。
+//
+// transport 由 wsTransport 按站点构建：只协商 HTTP/1.1（h2 上无法完成
+// Upgrade）、TLS SNI 跟随 Host 重写、忽略证书跟随站点设置——与普通
+// HTTPS 回源的 TLS 语义完全一致（strict SNI 源站 WSS 同样可用）。
+// 注意：WS 反代只回主源站，不匹配分路径回源规则（路径改写对 WS 无意义）。
 func (h *Handler) serveWebSocket(w http.ResponseWriter, r *http.Request, domain *model.DomainConfig, p serveParams) {
 	target, err := url.Parse(strings.TrimRight(domain.Origin, "/") + r.URL.RequestURI())
 	if err != nil {
 		http.Error(w, "源站地址无效", http.StatusBadGateway)
 		return
 	}
+	// TLS SNI：HTTPS/WSS 源站且配置了 Host 重写时，SNI 用重写域名；
+	// 否则用源站地址自身（Go 默认），HTTP/WSS 无 TLS 时忽略。
+	sni := ""
+	if strings.EqualFold(target.Scheme, "https") && p.st.HostRewrite != "" {
+		sni = sniHost(p.st.HostRewrite)
+	}
 	proxy := &httputil.ReverseProxy{
-		Transport: h.origin.Transport,
+		Transport: h.wsTransport(sni, p.st.OriginInsecure),
 		Director: func(req *http.Request) {
 			req.URL.Scheme = target.Scheme
 			req.URL.Host = target.Host

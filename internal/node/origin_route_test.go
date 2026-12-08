@@ -1,15 +1,19 @@
 package node
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Xiaolan2333/Xiaolan-CDN/internal/config"
 	"github.com/Xiaolan2333/Xiaolan-CDN/internal/model"
@@ -294,6 +298,107 @@ func TestOriginSNIIsolatedPerHostRewrite(t *testing.T) {
 		}
 	default:
 		t.Fatal("源站未收到站点二的请求")
+	}
+}
+
+// TestWebSocketProxySNIAndUpgrade 端到端：两个站点共用同一 WSS 源站、
+// 不同 Host 重写——各自动态 SNI 握手、强制 HTTP/1.1 协商、101 升级
+// 与双向数据透传都必须正常（strict SNI 源站 WSS 兼容性）。
+func TestWebSocketProxySNIAndUpgrade(t *testing.T) {
+	type seen struct {
+		sni   string
+		proto string
+	}
+	sniSeen := make(chan seen, 8)
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s := seen{sni: "", proto: r.Proto}
+		if r.TLS != nil {
+			s.sni = r.TLS.ServerName
+		}
+		select {
+		case sniSeen <- s:
+		default:
+		}
+		if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			http.Error(w, "expected websocket", http.StatusBadRequest)
+			return
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "no hijack", http.StatusInternalServerError)
+			return
+		}
+		conn, rw, _ := hj.Hijack()
+		defer conn.Close()
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+		_ = rw.Flush()
+		_, _ = conn.Write([]byte("ws-payload"))
+	}))
+	defer origin.Close()
+
+	tmp := t.TempDir()
+	logger := log.New(io.Discard, "", 0)
+	cache, err := NewCache(tmp+string(os.PathSeparator)+"cache", 1<<20, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configs := NewConfigClient("test-node", "test-token-01", logger)
+	// httptest 的自签证书不覆盖重写域名，按真实 strict SNI 场景开启忽略证书。
+	configs.store(&model.Snapshot{
+		Version: 1,
+		Domains: []model.DomainConfig{
+			{ID: 1, Name: "one.test", Origin: origin.URL, DefaultTTL: 60,
+				Settings: model.DomainSettings{HostRewrite: "one.example.com", OriginInsecure: true}},
+			{ID: 2, Name: "two.test", Origin: origin.URL, DefaultTTL: 60,
+				Settings: model.DomainSettings{HostRewrite: "two.example.com", OriginInsecure: true}},
+		},
+	})
+	h := NewHandler(config.Node{
+		DataDir: tmp, MaxObjectMB: 1, OriginTimeoutSec: 5, StaleWhileRevalidateSec: 3600,
+	}, "test-node", cache, configs, &Stats{}, logger)
+	node := httptest.NewServer(h)
+	defer node.Close()
+
+	// wsProbe 用原始 TCP 发起 WS 升级请求，返回节点透传的状态行与后续负载。
+	wsProbe := func(nodeURL, host string) (string, string) {
+		u, err := url.Parse(nodeURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn, err := net.DialTimeout("tcp", u.Host, 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		_, _ = conn.Write([]byte("GET /x HTTP/1.1\r\nHost: " + host + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"))
+		br := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+		if err != nil {
+			t.Fatalf("读取 WS 响应失败: %v", err)
+		}
+		payload, _ := io.ReadAll(br)
+		return resp.Status, string(payload)
+	}
+
+	for _, tc := range []struct {
+		host, wantSNI string
+	}{{"one.test", "one.example.com"}, {"two.test", "two.example.com"}} {
+		status, payload := wsProbe(node.URL, tc.host)
+		if !strings.Contains(status, "101") || !strings.Contains(payload, "ws-payload") {
+			t.Fatalf("%s 的 WS 升级应成功并透传数据: status=%q payload=%q", tc.host, status, payload)
+		}
+		select {
+		case s := <-sniSeen:
+			if s.sni != tc.wantSNI {
+				t.Fatalf("%s 的 TLS SNI 应为 %q: %q", tc.host, tc.wantSNI, s.sni)
+			}
+			if s.proto != "HTTP/1.1" {
+				t.Fatalf("WS 升级必须走 HTTP/1.1（h2 上无法 Upgrade），实际 %q", s.proto)
+			}
+		default:
+			t.Fatal("源站未收到升级请求")
+		}
 	}
 }
 
