@@ -1300,12 +1300,12 @@ func (h *Handler) buildOriginRequest(ctx context.Context, r *http.Request, targe
 		req.Header.Set(l2HopSigHeader, l2HopSignature(h.clusterKey(), req.Host, req.URL.RequestURI()))
 	} else if hostRewrite != "" {
 		req.Host = hostRewrite
-	} else if req.URL.Scheme == "https" {
-		// HTTPS 回源且未配置 host_rewrite 时，Host 必须跟随源站地址：
-		// 若沿用客户端访问的 CDN 域名，源站的 SNI/Host 不一致会导致证书校验
-		// 失败（或被源站按 Host 分流返回 404）。HTTP 回源保持原有行为，
-		// 以兼容需要用 CDN 域名作为 Host 的虚拟主机。
-		req.Host = req.URL.Host
+	} else {
+		// 未配置 Host 重写：回源 Host 使用客户端访问的域名（浏览器直连
+		// 源站的语义），源站按 Host 分流到对应站点。TLS SNI 同步跟随
+		// 访问域名（见 fetchOrigin），Host 与 SNI 保持一致。
+		// 需要按源站地址发送 Host 时，在「回源配置」填写 Host 重写。
+		req.Host = r.Host
 	}
 	if p.st.GeoHeader {
 		geo := "unknown"
@@ -1481,12 +1481,17 @@ func (h *Handler) fetchOrigin(w http.ResponseWriter, ctx context.Context, domain
 			}
 		}
 	}
-	// TLS SNI 跟随 Host 重写（域名级或分路径）：SNI 在握手阶段就发送，
-	// Host 请求头来不及表达。回源地址为 HTTPS 且做了重写时，SNI 用重写域名；
-	// 其余情况 SNI 用回源地址自身（Go 默认），HTTP 源站不涉及 TLS。
+	// TLS SNI 跟随访问域名：未配置 Host 重写时用客户端访问的 Host，
+	// 配置了重写（域名级/分路径）则用重写域名——SNI 在握手阶段发送，
+	// 与回源 Host 头保持一致，源站按虚拟主机路由（strict SNI）时才能命中。
+	// HTTP 源站不涉及 TLS。
 	sni := ""
-	if strings.HasPrefix(strings.ToLower(originBase), "https://") && hostRewrite != "" {
-		sni = sniHost(hostRewrite)
+	if strings.HasPrefix(strings.ToLower(originBase), "https://") {
+		if hostRewrite != "" {
+			sni = sniHost(hostRewrite)
+		} else {
+			sni = hostOnly(r.Host)
+		}
 	}
 	client := h.originClient(sni, p)
 	l2Header := ""

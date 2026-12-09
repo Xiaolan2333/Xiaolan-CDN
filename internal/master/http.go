@@ -640,6 +640,9 @@ func (s *Server) buildSnapshot(ctx context.Context) (*model.Snapshot, error) {
 	}
 	snap.ShieldPage = s.setting().ShieldPage
 	snap.ShieldKey = s.setting().ShieldKey
+	// 默认回源 Host 重写：站点未单独设置时使用全局默认值（strict SNI 源站
+	// 只需配置一次，无需逐站点填写；站点自己的 host_rewrite 优先）。
+	applyDefaultHostRewrite(snap, s.setting().DefaultHostRewrite)
 	challenges, chalErr := s.store.PendingChallenges(ctx)
 	if chalErr != nil {
 		// 挑战读不出来时必须留痕：否则节点 404 而日志里毫无线索。
@@ -648,6 +651,21 @@ func (s *Server) buildSnapshot(ctx context.Context) (*model.Snapshot, error) {
 	snap.ACMEChallenges = challenges
 	s.attachOCSPStaples(ctx, snap)
 	return snap, nil
+}
+
+// applyDefaultHostRewrite 给未单独设置 Host 重写的站点填充全局默认值。
+// 填充发生在配置快照上：节点侧重写 Host 头与 TLS SNI、预热与 WebSocket
+// 都直接读取站点设置，因此一处生效、全链路一致。
+func applyDefaultHostRewrite(snap *model.Snapshot, def string) {
+	def = strings.TrimSpace(def)
+	if snap == nil || def == "" {
+		return
+	}
+	for i := range snap.Domains {
+		if strings.TrimSpace(snap.Domains[i].Settings.HostRewrite) == "" {
+			snap.Domains[i].Settings.HostRewrite = def
+		}
+	}
 }
 
 // attachOCSPStaples 为开启 OCSP 装订的域名准备装订响应。

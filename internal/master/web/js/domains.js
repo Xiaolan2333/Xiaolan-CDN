@@ -274,7 +274,8 @@
       const l2Opts = [['', '请选择 L2 节点']].concat(l2Nodes.map(n => [n.id,
         (n.display_name || n.name) + (n.status === 'online' ? '' : '（离线）')]));
       box.innerHTML = '<div class="panel"><form id="d-origin" class="form-row">' +
-        '<div class="field"><label>Host 重写</label><input id="o-host" placeholder="留空使用原 Host" value="' + C.esc(st.host_rewrite || '') + '"></div>' +
+        '<div class="field"><label>Host 重写</label><input id="o-host" placeholder="留空使用系统默认 / 源站地址" value="' + C.esc(st.host_rewrite || '') + '">' +
+        '<div class="hint">留空时：若「系统设置 → 回源默认值」配置了默认回源 Host 重写则用默认值，否则 HTTPS 回源使用源站地址作为 Host/SNI。源站按 SNI/Host 绑定虚拟主机（strict SNI）时请填写源站证书对应的域名。</div></div>' +
         '<div class="field"><label>回源参数</label>' + C.optSel('o-params', [['all', '保留所有参数'], ['ignore', '忽略所有参数']], st.origin_params) + '</div>' +
         '<div class="field"><label>跟随重定向</label>' + C.boolSel('o-follow', st.follow_redirect) + '</div>' +
         '<div class="field"><label>HTTPS 回源忽略证书</label>' + C.boolSel('o-insecure', st.origin_insecure) + '</div>' +

@@ -95,8 +95,13 @@ func (a *AdminHandler) handlePrefetch(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		sni := ""
-		if strings.HasPrefix(strings.ToLower(originBase), "https://") && hostRewrite != "" {
-			sni = sniHost(hostRewrite)
+		if strings.HasPrefix(strings.ToLower(originBase), "https://") {
+			if hostRewrite != "" {
+				sni = sniHost(hostRewrite)
+			} else {
+				// 与正常回源一致：SNI 跟随站点访问域名。
+				sni = hostOnly(domain.Name)
+			}
 		}
 		req, err := http.NewRequest(http.MethodGet, normalizeOriginBase(originBase)+uri, nil)
 		if err != nil {
@@ -104,9 +109,9 @@ func (a *AdminHandler) handlePrefetch(w http.ResponseWriter, r *http.Request) {
 		}
 		if hostRewrite != "" {
 			req.Host = hostRewrite
-		} else if req.URL.Scheme == "https" {
-			// HTTPS 回源未配置 Host 重写时与正常回源一致：Host 跟随源站地址。
-			req.Host = req.URL.Host
+		} else {
+			// 与正常回源一致：回源 Host 使用站点访问域名。
+			req.Host = domain.Name
 		}
 		client := makeClient(sni)
 		resp, err := client.Do(req)

@@ -22,11 +22,15 @@ func (h *Handler) serveWebSocket(w http.ResponseWriter, r *http.Request, domain 
 		http.Error(w, "源站地址无效", http.StatusBadGateway)
 		return
 	}
-	// TLS SNI：HTTPS/WSS 源站且配置了 Host 重写时，SNI 用重写域名；
-	// 否则用源站地址自身（Go 默认），HTTP/WSS 无 TLS 时忽略。
+	// TLS SNI：与普通回源一致——配置了 Host 重写时用重写域名，
+	// 否则跟随客户端访问域名（与回源 Host 头保持一致）。
 	sni := ""
-	if strings.EqualFold(target.Scheme, "https") && p.st.HostRewrite != "" {
-		sni = sniHost(p.st.HostRewrite)
+	if strings.EqualFold(target.Scheme, "https") {
+		if p.st.HostRewrite != "" {
+			sni = sniHost(p.st.HostRewrite)
+		} else {
+			sni = hostOnly(r.Host)
+		}
 	}
 	proxy := &httputil.ReverseProxy{
 		Transport: h.wsTransport(sni, p.st.OriginInsecure),
@@ -37,9 +41,9 @@ func (h *Handler) serveWebSocket(w http.ResponseWriter, r *http.Request, domain 
 			req.URL.RawQuery = target.RawQuery
 			if p.st.HostRewrite != "" {
 				req.Host = p.st.HostRewrite
-			} else {
-				req.Host = target.Host
 			}
+			// 未配置重写时：ReverseProxy 克隆的原始请求已带客户端访问的
+			// Host，保持不变（与普通回源语义一致）。
 			// 与普通请求保持一致：补上 X-Forwarded-*，便于源站识别真实来源。
 			req.Header.Set("X-Forwarded-Host", r.Host)
 			proto := "http"

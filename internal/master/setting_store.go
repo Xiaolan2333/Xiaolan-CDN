@@ -24,13 +24,16 @@ type MasterSettings struct {
 	AdminKeyPEM  string // 面板私钥 PEM
 	// 品牌字样的默认值见 LoadMasterSettings：未在数据库中设置时回落到默认值，
 	// 管理员显式清空后（写入空串）则保持为空，便于隐藏徽标。
-	PanelTitle    string // 面板标题（浏览器标题栏）
-	BrandText     string // 左上角品牌文字
-	BrandBadge    string // 左上角徽标文字
-	DefaultCNAME  string // 默认 CNAME（沿用 default_cname）
-	ShieldPage    string // 默认 5 秒盾页面（域名未自定义时使用）
-	ShieldKey     string // 集群共享的 5 秒盾签名密钥
-	ForceHTTPS301 bool   // 强制 HTTPS 默认状态码为 301（否则 302）
+	PanelTitle   string // 面板标题（浏览器标题栏）
+	BrandText    string // 左上角品牌文字
+	BrandBadge   string // 左上角徽标文字
+	DefaultCNAME string // 默认 CNAME（沿用 default_cname）
+	// DefaultHostRewrite 是站点未单独设置时的默认回源 Host 重写
+	//（同时作为 TLS SNI），用于 strict SNI 源站统一配置。
+	DefaultHostRewrite string
+	ShieldPage         string // 默认 5 秒盾页面（域名未自定义时使用）
+	ShieldKey          string // 集群共享的 5 秒盾签名密钥
+	ForceHTTPS301      bool   // 强制 HTTPS 默认状态码为 301（否则 302）
 
 	// 网站图标（favicon）信息。图标二进制存放在 panel_assets 表，
 	// 这里只保留展示信息与缓存版本号。
@@ -185,6 +188,7 @@ func (s *Store) LoadMasterSettings(ctx context.Context) (MasterSettings, error) 
 	if strings.TrimSpace(out.DefaultCNAME) == "" {
 		out.DefaultCNAME = DefaultCNAMEAccess
 	}
+	out.DefaultHostRewrite = strings.TrimSpace(load("default_host_rewrite"))
 	out.ShieldPage = load("shield_page")
 	out.ShieldKey = load("shield_key")
 	out.ForceHTTPS301 = load("force_https_default_301") != "0"

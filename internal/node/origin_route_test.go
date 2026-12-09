@@ -402,6 +402,62 @@ func TestWebSocketProxySNIAndUpgrade(t *testing.T) {
 	}
 }
 
+// TestOriginHostAndSNIFollowAccessHost 未配置 Host 重写时，HTTPS 回源的
+// Host 头与 TLS SNI 都必须使用客户端访问的域名（浏览器直连源站语义）；
+// strict SNI / 按 Host 分流的源站依赖这一点。
+func TestOriginHostAndSNIFollowAccessHost(t *testing.T) {
+	type seen struct {
+		host string
+		sni  string
+	}
+	got := make(chan seen, 4)
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s := seen{host: r.Host}
+		if r.TLS != nil {
+			s.sni = r.TLS.ServerName
+		}
+		select {
+		case got <- s:
+		default:
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer origin.Close()
+
+	tmp := t.TempDir()
+	logger := log.New(io.Discard, "", 0)
+	cache, err := NewCache(tmp+string(os.PathSeparator)+"cache", 1<<20, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configs := NewConfigClient("test-node", "test-token-01", logger)
+	configs.store(&model.Snapshot{
+		Version: 1,
+		Domains: []model.DomainConfig{{
+			ID: 1, Name: "static.test", Origin: origin.URL, DefaultTTL: 60,
+			Settings: model.DomainSettings{OriginInsecure: true},
+		}},
+	})
+	h := NewHandler(config.Node{
+		DataDir: tmp, MaxObjectMB: 1, OriginTimeoutSec: 5, StaleWhileRevalidateSec: 3600,
+	}, "test-node", cache, configs, &Stats{}, logger)
+
+	if code, body := get(t, h, "http://static.test/x"); code != http.StatusOK || !strings.Contains(body, "ok") {
+		t.Fatalf("未配置 Host 重写时应回源成功: code=%d body=%q", code, body)
+	}
+	select {
+	case s := <-got:
+		if s.host != "static.test" {
+			t.Fatalf("回源 Host 应为访问域名 static.test: %q", s.host)
+		}
+		if s.sni != "static.test" {
+			t.Fatalf("TLS SNI 应跟随访问域名 static.test: %q", s.sni)
+		}
+	default:
+		t.Fatal("源站未收到请求")
+	}
+}
+
 // TestOriginSNIFollowsHostRewrite TLS SNI 必须跟随 Host 重写：
 // 回源地址（尤其 IP 直连）与源站证书域名不一致时，strict SNI 源站
 // 在握手阶段就回 handshake_failure，Host 请求头来不及表达。

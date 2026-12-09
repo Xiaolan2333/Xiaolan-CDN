@@ -62,6 +62,13 @@
           '<button class="btn sm" type="button" id="p-shield-preview-close">关闭</button></div>' +
           '<iframe id="p-shield-preview-frame" sandbox="allow-scripts" title="5 秒盾页面预览"></iframe></div></div>' +
 
+      '<div class="panel"><div class="panel-title">回源默认值</div><form id="set-origin-default" class="form-row">' +
+        '<div class="field"><label>默认回源 Host 重写</label><input id="p-default-rewrite" value="' + C.esc(panel.default_host_rewrite || '') + '" placeholder="例如 www.example.com">' +
+        '<div class="hint">站点未在「回源配置」中单独设置 Host 重写时使用该值（同时作为 TLS SNI）。' +
+        '源站按 SNI 绑定证书/虚拟主机（strict SNI）时可在这里统一填写源站证书对应的域名，无需逐站点配置；留空表示不启用。</div></div>' +
+        '<button class="btn primary" type="submit">保存回源默认值</button></form>' +
+        '<div class="sub" style="margin-top:8px">保存后立即随配置快照下发到全部在线节点；站点自己的 Host 重写优先。</div></div>' +
+
       '<div class="panel"><div class="panel-title">面板 HTTPS 证书</div><form id="set-cert" class="form-row">' +
         '<div class="field"><label>证书 PEM（.crt / .pem）</label><input type="file" id="p-cert-file" accept=".pem,.crt,.cer">' +
         '<textarea id="p-cert" rows="5" placeholder="-----BEGIN CERTIFICATE-----" spellcheck="false"></textarea></div>' +
@@ -69,6 +76,16 @@
         '<textarea id="p-key" rows="5" placeholder="-----BEGIN PRIVATE KEY-----" spellcheck="false"></textarea></div>' +
         '<button class="btn primary" type="submit">上传并启用</button>' +
         '<div class="hint">保存后需重启主控生效；证书需与面板访问域名匹配。</div></form></div>';
+
+    document.getElementById('set-origin-default').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        await C.api('/admin/panel', { method: 'PUT', body: {
+          default_host_rewrite: document.getElementById('p-default-rewrite').value.trim(),
+        }});
+        C.toast('回源默认值已保存'); await C.renderPage('settings');
+      } catch (err) { C.toast(err.message, true); }
+    });
 
     document.getElementById('set-brand').addEventListener('submit', async (e) => {
       e.preventDefault();

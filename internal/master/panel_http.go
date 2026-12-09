@@ -28,6 +28,8 @@ func (s *Server) getPanelSettings(w http.ResponseWriter, r *http.Request) {
 		"shield_page":    set.ShieldPage,
 		"force_https301": set.ForceHTTPS301,
 		"favicon":        s.faviconInfo(),
+		// 默认回源 Host 重写（站点未单独设置时生效，同时作为 TLS SNI）。
+		"default_host_rewrite": set.DefaultHostRewrite,
 	})
 }
 
@@ -44,6 +46,8 @@ func (s *Server) putPanelSettings(w http.ResponseWriter, r *http.Request) {
 		BrandBadge *string `json:"brand_badge"`
 		ShieldPage *string `json:"shield_page"`
 		Force301   *bool   `json:"force_https_default_301"`
+		// DefaultHostRewrite 是默认回源 Host 重写（站点未单独设置时生效）。
+		DefaultHostRewrite *string `json:"default_host_rewrite"`
 	}
 	if err := decodeJSON(w, r, &in); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -51,6 +55,7 @@ func (s *Server) putPanelSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	current := s.setting()
 	shieldChanged := false
+	rewriteChanged := false
 
 	if in.Path != nil {
 		p := normalizeAdminPath(*in.Path)
@@ -114,6 +119,22 @@ func (s *Server) putPanelSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if in.DefaultHostRewrite != nil {
+		v := strings.TrimSpace(*in.DefaultHostRewrite)
+		// 只接受裸主机名 / IP[:端口]：不能带协议或路径，避免把设置项
+		// 当成完整 URL 使用（节点会把它直接写入 Host 头与 TLS SNI）。
+		if v != "" && (strings.Contains(v, "://") || strings.ContainsAny(v, "/ \t")) {
+			writeErr(w, http.StatusBadRequest, "默认回源 Host 重写只能是主机名或 IP[:端口]，不能带协议或路径")
+			return
+		}
+		if v != current.DefaultHostRewrite {
+			rewriteChanged = true
+		}
+		if err := s.store.SetMeta(r.Context(), "default_host_rewrite", v); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
 	if in.CertPEM != nil || in.KeyPEM != nil {
 		certPEM, keyPEM := current.AdminCertPEM, current.AdminKeyPEM
 		if in.CertPEM != nil {
@@ -159,8 +180,8 @@ func (s *Server) putPanelSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	// 立即刷新内存设置，面板路径对当前进程生效（端口/HTTPS 需重启）。
 	s.refreshSettings()
-	if shieldChanged {
-		// 先刷新内存设置再提升版本号：避免节点在两者之间拉到"新版本 + 旧盾页"的快照。
+	if shieldChanged || rewriteChanged {
+		// 先刷新内存设置再提升版本号：避免节点在两者之间拉到"新版本 + 旧配置"的快照。
 		if _, err := s.store.BumpConfigVersion(r.Context()); err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
