@@ -25,7 +25,7 @@
 在服务器上执行：
 
 ```Bash
-apt update && apt install wget -y && wget https://github.com/Xiaolan2333/Xiaolan-CDN/releases/download/Xiaolan-CDN-V0.2.0/Xiaolan-CDN-Master-V0.2.0-Install.sh && bash Xiaolan-CDN-Master-V0.2.0-Install.sh
+apt update && apt install wget -y && wget https://github.com/Xiaolan2333/Xiaolan-CDN/releases/download/Xiaolan-CDN-V0.2.0-Fix/Xiaolan-CDN-Master-V0.2.0-Fix-Install.sh && bash Xiaolan-CDN-Master-V0.2.0-Fix-Install.sh
 ```
 
 #### 使用一键安装脚本安装节点
@@ -35,7 +35,7 @@ apt update && apt install wget -y && wget https://github.com/Xiaolan2333/Xiaolan
 在服务器上执行：
 
 ```Bash
-apt update && apt install wget -y && wget https://github.com/Xiaolan2333/Xiaolan-CDN/releases/download/Xiaolan-CDN-V0.2.0/Xiaolan-CDN-Node-V0.2.0-Install.sh && bash Xiaolan-CDN-Node-V0.2.0-Install.sh
+apt update && apt install wget -y && wget https://github.com/Xiaolan2333/Xiaolan-CDN/releases/download/Xiaolan-CDN-V0.2.0-Fix/Xiaolan-CDN-Node-V0.2.0-Fix-Install.sh && bash Xiaolan-CDN-Node-V0.2.0-Fix-Install.sh
 ```
 
 ### 从源码运行
