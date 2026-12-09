@@ -358,10 +358,10 @@ func mergeHeaders(base map[string]string, extra map[string]string) map[string]st
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Server", "Xiaolan-CDN")
 	h.stats.Requests.Add(1)
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+	if !methodAllowed(r.Method) {
 		h.stats.Errors.Add(1)
 		w.Header().Set("X-Cdn-Error", "method_not_allowed")
-		http.Error(w, "仅支持 GET/HEAD", http.StatusMethodNotAllowed)
+		http.Error(w, "仅支持 GET/HEAD 与 POST/PUT/PATCH/DELETE/OPTIONS", http.StatusMethodNotAllowed)
 		return
 	}
 	// ACME HTTP-01 校验：应答随配置快照下发，节点本地直接返回，
@@ -457,6 +457,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p := serveParams{st: st, reqHeaders: mergeHeaders(st.RequestHeaders, nil),
 			respHeaders: mergeHeaders(st.ResponseHeaders, nil), ctx: ctx, domainName: domain.Name, domainID: domain.ID}
 		h.serveWebSocket(w, r, domain, p)
+		return
+	}
+
+	// 非 GET/HEAD（写方法与预检）：直通源站，不缓存。
+	// 访问管控 / 频控已在上面执行；分路径回源与 Host/SNI 规则在直通链路内
+	// 复用（resolveOriginTarget / originSNIFor），保证与 GET 回源一致。
+	// 规则引擎的 URL 改写/自定义应答只作用于 GET/HEAD，避免改变写请求语义。
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		p := serveParams{st: st, reqHeaders: mergeHeaders(st.RequestHeaders, nil),
+			respHeaders: mergeHeaders(st.ResponseHeaders, nil), ctx: ctx,
+			domainName: domain.Name, domainID: domain.ID}
+		h.servePassthrough(w, r, domain, p)
 		return
 	}
 
@@ -1447,53 +1459,60 @@ func setL2Header(w http.ResponseWriter, res *fetched) {
 	}
 }
 
-func (h *Handler) fetchOrigin(w http.ResponseWriter, ctx context.Context, domain *model.DomainConfig, r *http.Request,
-	ifNoneMatch, ifModifiedSince string, p serveParams) (*fetched, error) {
-	uri := r.URL.RequestURI()
+// resolveOriginTarget 计算回源基址、Host 重写与请求 URI。
+//
+// 供普通回源（fetchOrigin）与直通回源（servePassthrough）共用：
+// 分路径回源匹配、参数忽略与路径改写在两条链路上必须完全一致。
+func resolveOriginTarget(domain *model.DomainConfig, r *http.Request, p serveParams) (originBase, hostRewrite, uri string) {
+	uri = r.URL.RequestURI()
 	if p.st.OriginParams == "ignore" {
 		uri = r.URL.Path
 	}
 	if uri == "" {
 		uri = "/"
 	}
-	originBase := domain.Origin
-	hostRewrite := p.st.HostRewrite
-	var matchedRoute *model.OriginRoute
+	originBase = domain.Origin
+	hostRewrite = p.st.HostRewrite
 	for i := range domain.OriginRoutes {
 		route := &domain.OriginRoutes[i]
 		if !route.Enabled || !originRouteMatches(route.PathPattern, r.URL.Path) {
 			continue
 		}
-		matchedRoute = route
-		break
-	}
-	if matchedRoute != nil {
-		if matchedRoute.Origin != "" {
-			originBase = matchedRoute.Origin
+		if route.Origin != "" {
+			originBase = route.Origin
 		}
-		if matchedRoute.HostRewrite != "" {
-			hostRewrite = matchedRoute.HostRewrite
+		if route.HostRewrite != "" {
+			hostRewrite = route.HostRewrite
 		}
-		if matchedRoute.PathRewrite != "" {
-			uri = strings.ReplaceAll(matchedRoute.PathRewrite, "{path}", r.URL.Path)
+		if route.PathRewrite != "" {
+			uri = strings.ReplaceAll(route.PathRewrite, "{path}", r.URL.Path)
 			if !strings.HasPrefix(uri, "/") {
 				uri = "/" + uri
 			}
 		}
+		break
 	}
-	// TLS SNI 跟随访问域名：未配置 Host 重写时用客户端访问的 Host，
-	// 配置了重写（域名级/分路径）则用重写域名——SNI 在握手阶段发送，
-	// 与回源 Host 头保持一致，源站按虚拟主机路由（strict SNI）时才能命中。
-	// HTTP 源站不涉及 TLS。
-	sni := ""
-	if strings.HasPrefix(strings.ToLower(originBase), "https://") {
-		if hostRewrite != "" {
-			sni = sniHost(hostRewrite)
-		} else {
-			sni = hostOnly(r.Host)
-		}
+	return originBase, hostRewrite, uri
+}
+
+// originSNIFor 计算 HTTPS 回源的 TLS SNI：未配置 Host 重写时用客户端访问的
+// Host，配置了重写（域名级/分路径）则用重写域名——SNI 在握手阶段发送，
+// 与回源 Host 头保持一致，源站按虚拟主机路由（strict SNI）时才能命中。
+// HTTP 源站不涉及 TLS。
+func originSNIFor(r *http.Request, originBase, hostRewrite string) string {
+	if !strings.HasPrefix(strings.ToLower(originBase), "https://") {
+		return ""
 	}
-	client := h.originClient(sni, p)
+	if hostRewrite != "" {
+		return sniHost(hostRewrite)
+	}
+	return hostOnly(r.Host)
+}
+
+func (h *Handler) fetchOrigin(w http.ResponseWriter, ctx context.Context, domain *model.DomainConfig, r *http.Request,
+	ifNoneMatch, ifModifiedSince string, p serveParams) (*fetched, error) {
+	originBase, hostRewrite, uri := resolveOriginTarget(domain, r, p)
+	client := h.originClient(originSNIFor(r, originBase, hostRewrite), p)
 	l2Header := ""
 
 	if l2 := h.selectL2Origin(r, p); l2 != nil {
