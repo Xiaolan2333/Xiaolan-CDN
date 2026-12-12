@@ -142,7 +142,7 @@
     const providers = [['letsencrypt', "Let's Encrypt（默认，无需 EAB）"], ['zerossl', 'ZeroSSL（需要 EAB）'], ['google', 'Google Trust Services（需要 EAB）']];
     const providerNames = { letsencrypt: "Let's Encrypt", zerossl: 'ZeroSSL', google: 'Google Trust Services' };
     const providerName = (id) => providerNames[id] || id || '未启用';
-    const keyTypes = [['ECC256', 'ECC256（默认，推荐）'], ['ECC384', 'ECC384'], ['RSA2048', 'RSA2048'], ['RSA4096', 'RSA4096']];
+    const keyTypes = [['RSA2048', 'RSA2048（默认，推荐）'], ['RSA4096', 'RSA4096'], ['ECC256', 'ECC256'], ['ECC384', 'ECC384']];
     const caForm = (prefix, c, title) => '<div class="panel"><div class="panel-title">' + title +
       '<span id="' + prefix + '-ca-active" class="sub" style="margin-left:8px;font-weight:400">当前签发 CA：' + C.esc(providerName(activeProvider)) + '</span></div>' +
       '<div class="sub" style="margin-bottom:10px">三家 CA 的邮箱、EAB 和账户密钥分别保存；切换服务商不会覆盖其它服务商已保存的 EAB。</div>' +
@@ -151,8 +151,8 @@
       '<div class="field"><label>联系邮箱</label><input id="' + prefix + '-email" value="' + C.esc(c.email || '') + '"></div>' +
       '<div class="field"><label>续签时间（天）</label><input id="' + prefix + '-renew" type="number" min="1" max="365" value="' + C.esc(c.renew_days || 60) + '">' +
       '<div class="hint">证书剩余有效期小于该天数时自动续签，默认 60 天。</div></div>' +
-      '<div class="field"><label>证书私钥算法</label>' + C.optSel(prefix + '-keytype', keyTypes, c.key_type || 'ECC256') +
-      '<div class="hint">ACME 签发时使用的私钥类型，默认 ECC256；RSA 兼容性更好但体积更大。</div></div>' +
+      '<div class="field"><label>证书私钥算法</label>' + C.optSel(prefix + '-keytype', keyTypes, c.key_type || 'RSA2048') +
+      '<div class="hint">ACME 签发时使用的私钥类型，默认 RSA2048；兼容性更好但体积略大。</div></div>' +
       '<div class="field eab-field"><label>EAB KID</label><input id="' + prefix + '-kid" value="' + C.esc(c.eab_kid || '') + '"></div>' +
       '<div class="field eab-field"><label>EAB HMAC</label><input id="' + prefix + '-hmac" value="' + C.esc(c.eab_hmac || '') + '"></div>' +
       '<button class="btn primary" type="submit">保存并设为当前签发 CA</button></form></div>';
@@ -162,7 +162,7 @@
       '<label>域名（可多选）</label>' + domainPicker('rca-issue-domains', issueDomainNames, '没有可自动签发的单域名站点') +
       '<div class="hint">每个勾选域名会独立提交一个签发任务；通配符站点（*.example.com）不在列表中，因为 ACME HTTP-01 无法校验，请用 DNS 验证方式申请后上传。</div></div>' +
       '<button class="btn primary" type="submit" id="rca-issue-btn">签发 / 续期所选域名</button></form>' +
-      '<div class="hint" style="margin-top:8px">当前签发 CA：<b id="rca-active-provider">' + C.esc(providerName(activeProvider)) + '</b>。签发使用「我的 CA 凭据」（每个账号独立，签发前必须先保存：服务商/邮箱/EAB），私钥算法默认 ECC256。' +
+      '<div class="hint" style="margin-top:8px">当前签发 CA：<b id="rca-active-provider">' + C.esc(providerName(activeProvider)) + '</b>。签发使用「我的 CA 凭据」（每个账号独立，签发前必须先保存：服务商/邮箱/EAB），私钥算法默认 RSA2048。' +
       '若站点当前是自定义证书，会在 CA 完成验证并签发成功后才替换，签发期间旧证书继续生效。</div>' +
       '<div id="rca-issue-status" class="issue-status" style="display:none"></div></div>';
 
@@ -411,7 +411,7 @@
         const saved = acmeConfigs[sel.value] || {};
         email.value = saved.email || '';
         renew.value = saved.renew_days || 60;
-        keytype.value = saved.key_type || 'ECC256';
+        keytype.value = saved.key_type || 'RSA2048';
         kid.value = saved.eab_kid || '';
         hmac.value = saved.eab_hmac || '';
         toggle();

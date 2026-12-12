@@ -1,7 +1,6 @@
 package master
 
 import (
-	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
@@ -15,17 +14,17 @@ import (
 	"time"
 )
 
-// TestNormalizeCertKeyType 校验私钥算法归一化：未知值与空值回落 ECC256。
+// TestNormalizeCertKeyType 校验私钥算法归一化：未知值与空值回落 RSA2048。
 func TestNormalizeCertKeyType(t *testing.T) {
 	cases := []struct{ in, want string }{
-		{"", CertKeyECC256},
+		{"", CertKeyRSA2048},
 		{"ECC256", CertKeyECC256},
 		{"ecc256", CertKeyECC256},
 		{" ECC384 ", CertKeyECC384},
 		{"RSA2048", CertKeyRSA2048},
 		{"rsa4096", CertKeyRSA4096},
-		{"DSA1024", CertKeyECC256},
-		{"garbage", CertKeyECC256},
+		{"DSA1024", CertKeyRSA2048},
+		{"garbage", CertKeyRSA2048},
 	}
 	for _, c := range cases {
 		if got := NormalizeCertKeyType(c.in); got != c.want {
@@ -106,14 +105,15 @@ func TestGenerateDomainKeyAllTypes(t *testing.T) {
 	}
 }
 
-// TestGenerateDomainKeyRejectsUnknown 校验未知算法按 ECC256 处理而不是报错。
+// TestGenerateDomainKeyRejectsUnknown 校验未知算法按 RSA2048 处理而不是报错。
 func TestGenerateDomainKeyRejectsUnknown(t *testing.T) {
 	signer, _, err := generateDomainKey("UNKNOWN")
 	if err != nil {
 		t.Fatalf("未知算法不应报错: %v", err)
 	}
-	if _, ok := signer.(*ecdsa.PrivateKey); !ok {
-		t.Fatal("未知算法应回落 ECDSA")
+	rsaKey, ok := signer.(*rsa.PrivateKey)
+	if !ok || rsaKey.N.BitLen() != 2048 {
+		t.Fatal("未知算法应回落 RSA2048")
 	}
 }
 

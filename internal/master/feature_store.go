@@ -26,7 +26,7 @@ type ACMEConfig struct {
 	// 0 或负数表示使用默认值 60。
 	RenewDays int `json:"renew_days"`
 	// KeyType 是 ACME 签发证书的私钥算法，可选 ECC256 / ECC384 / RSA2048 / RSA4096。
-	// 留空或未知值回落 ECC256。
+	// 留空或未知值回落 RSA2048。
 	KeyType string `json:"key_type"`
 }
 
@@ -37,7 +37,7 @@ const (
 	maxACMERenewDays = 365
 )
 
-// ACME 证书私钥算法。默认 ECC256。
+// ACME 证书私钥算法。默认 RSA2048。
 const (
 	CertKeyECC256  = "ECC256"
 	CertKeyECC384  = "ECC384"
@@ -45,10 +45,10 @@ const (
 	CertKeyRSA4096 = "RSA4096"
 )
 
-// CertKeyTypes 是允许的私钥算法列表（顺序用于前端下拉框）。
+// CertKeyTypes 是允许的私钥算法列表。
 var CertKeyTypes = []string{CertKeyECC256, CertKeyECC384, CertKeyRSA2048, CertKeyRSA4096}
 
-// NormalizeCertKeyType 归一化私钥算法：留空或未知值回落 ECC256。
+// NormalizeCertKeyType 归一化私钥算法：留空或未知值回落 RSA2048。
 func NormalizeCertKeyType(raw string) string {
 	switch strings.ToUpper(strings.TrimSpace(raw)) {
 	case CertKeyECC256:
@@ -60,7 +60,7 @@ func NormalizeCertKeyType(raw string) string {
 	case CertKeyRSA4096:
 		return CertKeyRSA4096
 	default:
-		return CertKeyECC256
+		return CertKeyRSA2048
 	}
 }
 

@@ -105,11 +105,11 @@ func (s *Store) EnsureMasterSettings(ctx context.Context) (MasterSettings, bool,
 
 // migrateLegacyBrand 把旧版本的默认品牌字样升级为新默认值。
 //
-// 旧版本默认值是「CDN 控制台」/「MASTER」，新版本为「Xiaolan-CDN」/「V0.2.0」。
+// 旧版本默认值是「CDN 控制台」/「MASTER」/「V0.2.0」，新版本为「Xiaolan-CDN」/「V0.2.1」。
 // 只有当前值仍等于旧默认值时才替换，管理员自定义过的品牌不受影响；
 // 迁移只执行一次（由 sys_meta 中的标记位记录）。
 func (s *Store) migrateLegacyBrand(ctx context.Context) error {
-	const migratedKey = "brand_default_migrated_v2"
+	const migratedKey = "brand_default_migrated_v3"
 	if _, err := s.GetMeta(ctx, migratedKey); err == nil {
 		return nil
 	} else if !errors.Is(err, sql.ErrNoRows) {
@@ -118,6 +118,9 @@ func (s *Store) migrateLegacyBrand(ctx context.Context) error {
 	pairs := []struct{ key, old, next string }{
 		{"brand_text", "CDN 控制台", defaultBrandText},
 		{"brand_badge", "MASTER", defaultBrandBadge},
+		// 老版本把默认徽标写进了数据库；仅当值仍是旧默认值时才升级，
+		// 管理员自定义的徽标不会被覆盖。
+		{"brand_badge", "V0.2.0", defaultBrandBadge},
 	}
 	for _, p := range pairs {
 		cur, err := s.GetMeta(ctx, p.key)
@@ -173,7 +176,7 @@ func (s *Store) LoadMasterSettings(ctx context.Context) (MasterSettings, error) 
 	out.PanelTitle = load("panel_title")
 	out.BrandText = load("brand_text")
 	out.BrandBadge = load("brand_badge")
-	// 记录徽标是否在数据库中显式设置过，区分"从未配置"（用默认 V0.2.0）
+	// 记录徽标是否在数据库中显式设置过，区分"从未配置"（用默认 V0.2.1）
 	// 与"显式清空"（隐藏徽标）。
 	if _, err := s.GetMeta(ctx, "brand_badge"); errors.Is(err, sql.ErrNoRows) {
 		out.brandBadgeUnset = true
@@ -210,7 +213,7 @@ const LegacyDefaultCNAME = "cname.xiaolan-cdn.com"
 // 品牌字样的默认值。管理员可在「系统设置 → 品牌与外观」中修改。
 const (
 	defaultBrandText  = "Xiaolan-CDN"
-	defaultBrandBadge = "V0.2.0"
+	defaultBrandBadge = "V0.2.1"
 )
 
 // sanitizeBrand 清理品牌字样：去除控制字符、折叠空白并按字符数截断。

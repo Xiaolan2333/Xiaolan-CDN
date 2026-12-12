@@ -175,7 +175,7 @@ CREATE TABLE IF NOT EXISTS billing_user_acme (
   eab_hmac VARCHAR(255) NOT NULL DEFAULT '',
   account_key TEXT,
   renew_days INT NOT NULL DEFAULT 60 COMMENT '续签阈值（天）：剩余有效期小于该值时续签',
-  key_type VARCHAR(16) NOT NULL DEFAULT 'ECC256' COMMENT '证书私钥算法：ECC256/ECC384/RSA2048/RSA4096',
+  key_type VARCHAR(16) NOT NULL DEFAULT 'RSA2048' COMMENT '证书私钥算法：ECC256/ECC384/RSA2048/RSA4096',
   PRIMARY KEY (user_id, provider)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='用户 CA 凭据（按服务商隔离）';
 

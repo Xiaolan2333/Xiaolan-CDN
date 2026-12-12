@@ -158,8 +158,8 @@ func (s *Store) migrate(ctx context.Context) error {
 		{"cdn_access_logs", "url", "ADD COLUMN url VARCHAR(2048) NOT NULL DEFAULT ''"},
 		// ACME 续签阈值（天），默认 60；旧库补列后现有用户沿用该默认值。
 		{"billing_user_acme", "renew_days", "ADD COLUMN renew_days INT NOT NULL DEFAULT 60"},
-		// ACME 证书私钥算法，默认 ECC256。
-		{"billing_user_acme", "key_type", "ADD COLUMN key_type VARCHAR(16) NOT NULL DEFAULT 'ECC256'"},
+		// ACME 证书私钥算法，默认 RSA2048。
+		{"billing_user_acme", "key_type", "ADD COLUMN key_type VARCHAR(16) NOT NULL DEFAULT 'RSA2048'"},
 		// 证书签发时间，用于续签冷却（避免短有效期证书在阈值偏大时反复签发）。
 		{"cdn_certificates", "issued_at", "ADD COLUMN issued_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)"},
 		// DNS 容灾：切换时会把 TTL 压到 60 秒，恢复时需要还原原始 TTL。

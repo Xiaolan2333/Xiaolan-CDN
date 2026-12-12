@@ -19,7 +19,7 @@ func TestApplyBranding(t *testing.T) {
 	if !strings.Contains(got, "Xiaolan-CDN") {
 		t.Fatalf("默认品牌文字缺失: %s", got)
 	}
-	if !strings.Contains(got, `<span class="badge">V0.2.0</span>`) {
+	if !strings.Contains(got, `<span class="badge">V0.2.1</span>`) {
 		t.Fatalf("默认徽标缺失: %s", got)
 	}
 	if strings.Contains(got, "BRAND_TEXT") || strings.Contains(got, "BRAND_BADGE") {

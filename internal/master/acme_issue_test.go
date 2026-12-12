@@ -1,9 +1,8 @@
 package master
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -97,23 +96,22 @@ func TestValidateIssuedCertRejectsCorruptDER(t *testing.T) {
 	}
 }
 
-// TestIssuePrefersECCDefault 确认未配置时默认算法为 ECC256（与界面默认一致）。
-func TestIssuePrefersECCDefault(t *testing.T) {
+// TestIssuePrefersRSADefault 确认未配置时默认算法为 RSA2048（与界面默认一致）。
+func TestIssuePrefersRSADefault(t *testing.T) {
 	cfg := ACMEConfig{}
-	if got := NormalizeCertKeyType(cfg.KeyType); got != CertKeyECC256 {
-		t.Fatalf("默认算法应为 ECC256，实际 %s", got)
+	if got := NormalizeCertKeyType(cfg.KeyType); got != CertKeyRSA2048 {
+		t.Fatalf("默认算法应为 RSA2048，实际 %s", got)
 	}
-	// 生成的密钥确实为 ECDSA P-256
 	signer, keyPEM, err := generateDomainKey(cfg.KeyType)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ec, ok := signer.(*ecdsa.PrivateKey)
-	if !ok || ec.Curve != elliptic.P256() {
-		t.Fatal("默认应生成 ECDSA P-256 私钥")
+	rsaKey, ok := signer.(*rsa.PrivateKey)
+	if !ok || rsaKey.N.BitLen() != 2048 {
+		t.Fatal("默认应生成 RSA2048 私钥")
 	}
 	block, _ := pem.Decode([]byte(keyPEM))
-	if block == nil || block.Type != "EC PRIVATE KEY" {
-		t.Fatal("默认私钥应为 EC PRIVATE KEY PEM")
+	if block == nil || block.Type != "PRIVATE KEY" {
+		t.Fatal("默认私钥应为 PKCS#8 PRIVATE KEY PEM")
 	}
 }

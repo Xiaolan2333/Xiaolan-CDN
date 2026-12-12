@@ -21,8 +21,8 @@
       '<div class="panel"><div class="panel-title">品牌与外观</div><form id="set-brand" class="form-row">' +
         '<div class="field"><label>左上角品牌文字</label><input id="p-brand-text" value="' + C.esc(panel.brand_text || 'Xiaolan-CDN') + '" placeholder="Xiaolan-CDN" maxlength="40">' +
         '<div class="hint">显示在控制台左上角、浏览器标题与登录框，留空使用默认「Xiaolan-CDN」。</div></div>' +
-        '<div class="field"><label>左上角徽标文字</label><input id="p-brand-badge" value="' + C.esc(panel.brand_badge || '') + '" placeholder="V0.2.0，留空则不显示" maxlength="16">' +
-        '<div class="hint">品牌文字右侧的小标记，例如 V0.2.0、MASTER、生产环境；留空则隐藏。</div></div>' +
+        '<div class="field"><label>左上角徽标文字</label><input id="p-brand-badge" value="' + C.esc(panel.brand_badge || '') + '" placeholder="V0.2.1，留空则不显示" maxlength="16">' +
+        '<div class="hint">品牌文字右侧的小标记，例如 V0.2.1、MASTER、生产环境；留空则隐藏。</div></div>' +
         '<button class="btn primary" type="submit">保存品牌设置</button></form>' +
         '<div class="favicon-row">' +
           '<div class="favicon-preview"><img id="p-favicon-img" src="' + (C.basePath || '/admin') + '/favicon.ico?v=' + C.esc((panel.favicon && panel.favicon.favicon_version) || 'default') + '" alt="网站图标"></div>' +

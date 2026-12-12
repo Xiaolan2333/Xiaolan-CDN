@@ -82,7 +82,7 @@ func decodeEAB(value string) []byte {
 }
 
 // generateDomainKey 按指定算法生成证书私钥，返回签名器与 PEM 编码。
-// 支持 ECC256 / ECC384 / RSA2048 / RSA4096，未知值回落 ECC256。
+// 支持 ECC256 / ECC384 / RSA2048 / RSA4096，未知值回落 RSA2048。
 func generateDomainKey(keyType string) (crypto.Signer, string, error) {
 	switch NormalizeCertKeyType(keyType) {
 	case CertKeyECC384:
@@ -99,7 +99,7 @@ func generateDomainKey(keyType string) (crypto.Signer, string, error) {
 		return generateRSAKey(2048)
 	case CertKeyRSA4096:
 		return generateRSAKey(4096)
-	default: // ECC256
+	case CertKeyECC256:
 		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
 			return nil, "", err
@@ -109,6 +109,8 @@ func generateDomainKey(keyType string) (crypto.Signer, string, error) {
 			return nil, "", err
 		}
 		return key, string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der})), nil
+	default:
+		return generateRSAKey(2048)
 	}
 }
 
