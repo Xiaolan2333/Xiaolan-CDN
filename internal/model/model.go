@@ -60,21 +60,35 @@ type RuleConfig struct {
 	Priority int    `json:"priority"`
 }
 
+// RedirectRule 是站点级 URL 重定向规则。
+// MatchType 为 domain 时匹配请求 Host，为 url 时匹配 URL 路径。
+type RedirectRule struct {
+	ID         int64  `json:"id"`
+	DomainID   int64  `json:"domain_id"`
+	MatchType  string `json:"match_type"`  // domain / url
+	MatchValue string `json:"match_value"` // 域名或 URL 路径
+	TargetURL  string `json:"target_url"`
+	StatusCode int    `json:"status_code"` // 301 / 302
+	KeepQuery  bool   `json:"keep_query"`  // 是否保留原请求参数
+	Enabled    bool   `json:"enabled"`
+}
+
 // DomainConfig 是下发到节点的精简域名配置。
 type DomainConfig struct {
-	ID           int64          `json:"id"`
-	Name         string         `json:"name"`
-	Origin       string         `json:"origin"`
-	DefaultTTL   int            `json:"default_ttl"`
-	Rules        []RuleConfig   `json:"rules"`
-	Settings     DomainSettings `json:"settings"`
-	CdnRules     []CdnRule      `json:"cdn_rules"`
-	OriginRoutes []OriginRoute  `json:"origin_routes"`
-	Paused       bool           `json:"paused"`
-	TrafficUsed  int64          `json:"traffic_used"`
-	CertPEM      string         `json:"cert_pem"`
-	KeyPEM       string         `json:"key_pem"`
-	OCSPStaple   string         `json:"ocsp_staple"` // Base64 OCSP 响应，开启装订时下发
+	ID            int64          `json:"id"`
+	Name          string         `json:"name"`
+	Origin        string         `json:"origin"`
+	DefaultTTL    int            `json:"default_ttl"`
+	Rules         []RuleConfig   `json:"rules"`
+	Settings      DomainSettings `json:"settings"`
+	CdnRules      []CdnRule      `json:"cdn_rules"`
+	OriginRoutes  []OriginRoute  `json:"origin_routes"`
+	RedirectRules []RedirectRule `json:"redirect_rules"`
+	Paused        bool           `json:"paused"`
+	TrafficUsed   int64          `json:"traffic_used"`
+	CertPEM       string         `json:"cert_pem"`
+	KeyPEM        string         `json:"key_pem"`
+	OCSPStaple    string         `json:"ocsp_staple"` // Base64 OCSP 响应，开启装订时下发
 }
 
 // DomainUsage 是一次心跳中某域名的用量。

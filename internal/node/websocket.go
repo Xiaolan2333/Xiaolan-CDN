@@ -1,7 +1,6 @@
 package node
 
 import (
-	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -15,32 +14,28 @@ import (
 // transport 由 wsTransport 按站点构建：只协商 HTTP/1.1（h2 上无法完成
 // Upgrade）、TLS SNI 跟随 Host 重写、忽略证书跟随站点设置——与普通
 // HTTPS 回源的 TLS 语义完全一致（strict SNI 源站 WSS 同样可用）。
-// 注意：WS 反代只回主源站，不匹配分路径回源规则（路径改写对 WS 无意义）。
+// WebSocket 与普通回源共用 resolveOriginTarget，分路径回源、回源 Host
+// 与回源路径前缀映射对 WS 升级请求同样生效。
 func (h *Handler) serveWebSocket(w http.ResponseWriter, r *http.Request, domain *model.DomainConfig, p serveParams) {
-	target, err := url.Parse(strings.TrimRight(domain.Origin, "/") + r.URL.RequestURI())
+	originBase, hostRewrite, uri := resolveOriginTarget(domain, r, p)
+	target, err := url.Parse(normalizeOriginBase(originBase) + uri)
 	if err != nil {
 		http.Error(w, "源站地址无效", http.StatusBadGateway)
 		return
 	}
-	// TLS SNI：与普通回源一致——配置了 Host 重写时用重写域名，
-	// 否则跟随客户端访问域名（与回源 Host 头保持一致）。
-	sni := ""
-	if strings.EqualFold(target.Scheme, "https") {
-		if p.st.HostRewrite != "" {
-			sni = sniHost(p.st.HostRewrite)
-		} else {
-			sni = hostOnly(r.Host)
-		}
-	}
+	sni := originSNIFor(r, originBase, hostRewrite)
 	proxy := &httputil.ReverseProxy{
 		Transport: h.wsTransport(sni, p.st.OriginInsecure),
-		Director: func(req *http.Request) {
+		// 使用 Rewrite 避免 ReverseProxy 在 Director 之后再次追加 RemoteAddr。
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			req := pr.Out
 			req.URL.Scheme = target.Scheme
 			req.URL.Host = target.Host
 			req.URL.Path = target.Path
+			req.URL.RawPath = target.RawPath
 			req.URL.RawQuery = target.RawQuery
-			if p.st.HostRewrite != "" {
-				req.Host = p.st.HostRewrite
+			if hostRewrite != "" {
+				req.Host = hostRewrite
 			}
 			// 未配置重写时：ReverseProxy 克隆的原始请求已带客户端访问的
 			// Host，保持不变（与普通回源语义一致）。
@@ -51,16 +46,10 @@ func (h *Handler) serveWebSocket(w http.ResponseWriter, r *http.Request, domain 
 				proto = "https"
 			}
 			req.Header.Set("X-Forwarded-Proto", proto)
-			if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-				if prior := req.Header.Get("X-Forwarded-For"); prior != "" {
-					req.Header.Set("X-Forwarded-For", prior+", "+host)
-				} else {
-					req.Header.Set("X-Forwarded-For", host)
-				}
-			}
 			for k, v := range p.reqHeaders {
 				req.Header.Set(k, v)
 			}
+			setOriginClientIP(req, pr.In)
 		},
 		// 站点/规则配置的响应头同样作用于 WS 握手响应。
 		ModifyResponse: func(resp *http.Response) error {

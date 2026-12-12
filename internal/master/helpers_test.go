@@ -86,8 +86,14 @@ func TestDefaultDomainSettingsJSON(t *testing.T) {
 	if err := json.Unmarshal(raw, &back); err != nil {
 		t.Fatal(err)
 	}
-	if back.StatusTTL != 60 {
+	if back.StatusTTL != 0 {
 		t.Fatalf("默认状态码 TTL 异常: %d", back.StatusTTL)
+	}
+	if back.FiveSecondTTLSec != 600 {
+		t.Fatalf("默认盾验证有效期异常: %d", back.FiveSecondTTLSec)
+	}
+	if back.Passthrough {
+		t.Fatal("透传模式默认应关闭")
 	}
 }
 

@@ -1,6 +1,7 @@
 package master
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -54,8 +55,8 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 以现有设置为基准叠加请求字段，未提交的字段保持不变。
-	body, _ := json.Marshal(raw)
-	if err := json.Unmarshal(body, &st); err != nil {
+	// 未知字段直接报错，避免客户端拼错字段名时被静默丢弃、配置看似保存成功。
+	if err := mergeDomainSettingsJSON(&st, raw); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -70,6 +71,18 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
+}
+
+// mergeDomainSettingsJSON 把部分 JSON 字段合并到已有设置中。
+// 使用 DisallowUnknownFields 明确拒绝未知字段，而不是静默忽略。
+func mergeDomainSettingsJSON(st *model.DomainSettings, raw map[string]json.RawMessage) error {
+	body, err := json.Marshal(raw)
+	if err != nil {
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	return dec.Decode(st)
 }
 
 func (s *Server) ListCdnRules(w http.ResponseWriter, r *http.Request) {

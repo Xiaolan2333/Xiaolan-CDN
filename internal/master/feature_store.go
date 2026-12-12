@@ -4,13 +4,18 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 
 	"github.com/Xiaolan2333/Xiaolan-CDN/internal/model"
 )
 
-// ACMEConfig 是某个用户或全局的 CA 配置。
+// ErrACMEActiveProviderMissing 表示用户保存过 CA 配置，但没有显式启用任何服务商。
+// 签发前必须让用户选择并保存当前 CA，不能按字母序猜测。
+var ErrACMEActiveProviderMissing = errors.New("已保存 CA 配置，但未选择当前启用的 CA 服务商")
+
+// ACMEConfig 是某个用户、某个 CA 服务商的独立配置。
 type ACMEConfig struct {
 	Provider   string `json:"provider"`
 	Email      string `json:"email"`
@@ -238,6 +243,27 @@ func (s *Store) SaveChallenge(ctx context.Context, token, response string, ttl t
 	return err
 }
 
+// SaveChallengeAndBumpConfigVersion 在同一事务中保存挑战并递增配置版本。
+// 若两者分离，SaveChallenge 成功而版本递增失败时节点永远收不到挑战，
+// CA 校验会得到 404。
+func (s *Store) SaveChallengeAndBumpConfigVersion(ctx context.Context, token, response string, ttl time.Duration) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO cdn_challenges (token, response, expires_at)
+		VALUES (?,?,DATE_ADD(NOW(3), INTERVAL ? SECOND))
+		ON DUPLICATE KEY UPDATE response=VALUES(response), expires_at=VALUES(expires_at)`,
+		token, response, int(ttl.Seconds())); err != nil {
+		return err
+	}
+	if _, err := s.bumpConfigVersion(ctx, tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // PendingChallenges 返回仍在有效期内的 ACME 挑战应答，供配置快照下发到节点。
 //
 // ttl_seconds 是按数据库自身时钟算出的剩余秒数（相对时长）：节点收到后
@@ -320,12 +346,13 @@ type ExpiringCertificate struct {
 // 避免阈值大于证书寿命（例如 90 天证书配 365 天阈值）导致每次检查都重新签发、
 // 快速耗尽 CA 配额。
 func (s *Store) ExpiringCertificates(ctx context.Context) ([]ExpiringCertificate, error) {
-	// INNER JOIN 用户 CA 配置：没有 CA 配置的用户不参与自动续签。
+	// INNER JOIN 当前启用的用户 CA 配置：没有 CA 配置的用户不参与自动续签。
 	rows, err := s.db.QueryContext(ctx, `SELECT d.id, d.owner_id, d.name, d.origin, d.default_ttl, d.enabled, d.created_at, d.updated_at,
 			c.expires_at, c.issued_at, a.renew_days
 		FROM cdn_certificates c
 		JOIN cdn_domains d ON d.id=c.domain_id
-		JOIN billing_user_acme a ON a.user_id=d.owner_id
+		JOIN billing_user_acme_active act ON act.user_id=d.owner_id
+		JOIN billing_user_acme a ON a.user_id=act.user_id AND a.provider=act.provider
 		WHERE c.issuer<>?`, model.CertIssuerCustom)
 	if err != nil {
 		return nil, err
@@ -368,49 +395,142 @@ func scanDomainWithTrailing(sc scanner, extra ...any) (model.Domain, error) {
 	return d, nil
 }
 
-// GetACMEConfig 返回指定用户的 CA 配置。
-//
-// 没有管理员全局默认 CA：每个用户（含管理员）签发前必须先保存
-// 「我的 CA 凭据」。Provider 为空表示该用户尚未配置 CA，
-// 签发方应给出明确提示，而不是静默使用别人的账户/EAB。
-func (s *Store) GetACMEConfig(ctx context.Context, userID int64) (ACMEConfig, error) {
+// NormalizeCAProvider 把 CA 服务商名称归一化为固定存储键。
+// 目前只支持三家；空值兼容旧数据按 Let's Encrypt 处理。
+func NormalizeCAProvider(provider string) string {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "zerossl":
+		return "zerossl"
+	case "google":
+		return "google"
+	default:
+		return "letsencrypt"
+	}
+}
+
+const acmeConfigColumns = `provider, email, eab_kid, eab_hmac, account_key, renew_days, key_type`
+
+func scanACMEConfig(sc scanner) (ACMEConfig, error) {
 	var cfg ACMEConfig
 	var key sql.NullString
 	var renewDays sql.NullInt64
 	var keyType sql.NullString
-	err := s.db.QueryRowContext(ctx, `SELECT provider, email, eab_kid, eab_hmac, account_key, renew_days, key_type FROM billing_user_acme WHERE user_id=?`, userID).
-		Scan(&cfg.Provider, &cfg.Email, &cfg.EABKID, &cfg.EABHMAC, &key, &renewDays, &keyType)
-	if err == sql.ErrNoRows {
-		// 未配置：返回空配置（Provider 为空），由调用方提示先配置 CA。
-		return cfg, nil
-	}
+	err := sc.Scan(&cfg.Provider, &cfg.Email, &cfg.EABKID, &cfg.EABHMAC, &key, &renewDays, &keyType)
 	if err != nil {
 		return cfg, err
 	}
+	cfg.Provider = NormalizeCAProvider(cfg.Provider)
 	cfg.AccountKey = key.String
 	cfg.RenewDays = NormalizeRenewDays(int(renewDays.Int64))
 	cfg.KeyType = NormalizeCertKeyType(keyType.String)
 	return cfg, nil
 }
 
-// SaveACMEConfig 保存用户 CA 配置。
+// GetACMEConfig 返回指定用户当前启用的 CA 配置。
 //
+// 每个用户的 CA 凭据按服务商分别存储；签发与续签只使用当前启用的服务商。
+// 没有管理员全局默认 CA：每个用户（含管理员）签发前必须先保存
+// 「我的 CA 凭据」。Provider 为空表示该用户尚未配置 CA。
+func (s *Store) GetACMEConfig(ctx context.Context, userID int64) (ACMEConfig, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT a.provider, a.email, a.eab_kid, a.eab_hmac,
+		a.account_key, a.renew_days, a.key_type
+		FROM billing_user_acme a
+		JOIN billing_user_acme_active act ON act.user_id=a.user_id AND act.provider=a.provider
+		WHERE a.user_id=?`, userID)
+	cfg, err := scanACMEConfig(row)
+	if err == nil {
+		return cfg, nil
+	}
+	if err != sql.ErrNoRows {
+		return cfg, err
+	}
+	// 没有 active 记录时不要按 provider 字母序猜测：用户可能保存了多套配置，
+	// 隐式选择会让实际签发服务商与面板显示不一致。没有配置才返回空配置。
+	var marker int
+	err = s.db.QueryRowContext(ctx, `SELECT 1 FROM billing_user_acme WHERE user_id=? LIMIT 1`, userID).Scan(&marker)
+	if err == sql.ErrNoRows {
+		return cfg, nil
+	}
+	if err != nil {
+		return cfg, err
+	}
+	return cfg, ErrACMEActiveProviderMissing
+}
+
+// GetACMEConfigForProvider 返回指定用户、指定 CA 服务商的独立配置。
+func (s *Store) GetACMEConfigForProvider(ctx context.Context, userID int64, provider string) (ACMEConfig, error) {
+	provider = NormalizeCAProvider(provider)
+	row := s.db.QueryRowContext(ctx, `SELECT `+acmeConfigColumns+`
+		FROM billing_user_acme WHERE user_id=? AND provider=?`, userID, provider)
+	cfg, err := scanACMEConfig(row)
+	if err == sql.ErrNoRows {
+		return ACMEConfig{Provider: provider}, nil
+	}
+	return cfg, err
+}
+
+// ListACMEConfigs 返回用户的全部服务商配置，以及当前启用的服务商。
+func (s *Store) ListACMEConfigs(ctx context.Context, userID int64) ([]ACMEConfig, string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+acmeConfigColumns+`
+		FROM billing_user_acme WHERE user_id=? ORDER BY provider`, userID)
+	if err != nil {
+		return nil, "", err
+	}
+	defer rows.Close()
+	configs := make([]ACMEConfig, 0, 3)
+	for rows.Next() {
+		cfg, err := scanACMEConfig(rows)
+		if err != nil {
+			return nil, "", err
+		}
+		configs = append(configs, cfg)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, "", err
+	}
+	var activeProvider string
+	err = s.db.QueryRowContext(ctx, `SELECT provider FROM billing_user_acme_active WHERE user_id=?`, userID).Scan(&activeProvider)
+	if err != nil && err != sql.ErrNoRows {
+		return nil, "", err
+	}
+	activeProvider = NormalizeCAProvider(activeProvider)
+	if err == sql.ErrNoRows || len(configs) == 0 {
+		// 不隐式选择第一条配置；由用户显式保存要启用的服务商。
+		activeProvider = ""
+	}
+	return configs, activeProvider, nil
+}
+
+// SaveACMEConfig 保存指定服务商的 CA 配置，并把该服务商设为当前启用项。
+//
+// 不同服务商使用独立行，保存 Google 的 EAB 不会覆盖已保存的 ZeroSSL 配置。
 // userID == 0 是内置管理员账号（admin_token 登录）：其 CA 凭据只用于
 // 未归属（owner_id=0）的站点；其它用户的站点永远只读各自用户的配置，
 // 不存在全局默认回退。
 func (s *Store) SaveACMEConfig(ctx context.Context, userID int64, cfg ACMEConfig) error {
-	if cfg.Provider == "" {
-		cfg.Provider = "letsencrypt"
-	}
+	cfg.Provider = NormalizeCAProvider(cfg.Provider)
 	cfg.RenewDays = NormalizeRenewDays(cfg.RenewDays)
 	cfg.KeyType = NormalizeCertKeyType(cfg.KeyType)
-	_, err := s.db.ExecContext(ctx, `INSERT INTO billing_user_acme (user_id, provider, email, eab_kid, eab_hmac, account_key, renew_days, key_type)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO billing_user_acme
+		(user_id, provider, email, eab_kid, eab_hmac, account_key, renew_days, key_type)
 		VALUES (?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE
-		provider=VALUES(provider), email=VALUES(email), eab_kid=VALUES(eab_kid),
-		eab_hmac=VALUES(eab_hmac), account_key=VALUES(account_key), renew_days=VALUES(renew_days),
-		key_type=VALUES(key_type)`,
-		userID, cfg.Provider, cfg.Email, cfg.EABKID, cfg.EABHMAC, nullString(cfg.AccountKey), cfg.RenewDays, cfg.KeyType)
-	return err
+		email=VALUES(email), eab_kid=VALUES(eab_kid), eab_hmac=VALUES(eab_hmac),
+		account_key=COALESCE(NULLIF(VALUES(account_key), ''), account_key),
+		renew_days=VALUES(renew_days), key_type=VALUES(key_type)`,
+		userID, cfg.Provider, cfg.Email, cfg.EABKID, cfg.EABHMAC, nullString(cfg.AccountKey),
+		cfg.RenewDays, cfg.KeyType); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO billing_user_acme_active (user_id, provider)
+		VALUES (?,?) ON DUPLICATE KEY UPDATE provider=VALUES(provider)`, userID, cfg.Provider); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // CreatePrefetch 创建预热任务。

@@ -14,13 +14,13 @@
           '<img src="' + (C.basePath || '/admin') + '/img/about.png" alt="Xiaolan-CDN">' +
           '<div>' +
             '<h2 class="about-name">Xiaolan-CDN</h2>' +
-            '<span class="about-version">V0.2.0</span>' +
+            '<span class="about-version">V0.2.1</span>' +
             '<a class="about-link" href="https://github.com/Xiaolan2333/Xiaolan-CDN" target="_blank" rel="noopener">🔗 https://github.com/Xiaolan2333/Xiaolan-CDN</a>' +
           '</div>' +
         '</div>' +
         '<div class="kv">' +
           '<div>软件名称</div><div>Xiaolan-CDN</div>' +
-          '<div>当前版本</div><div>V0.2.0</div>' +
+          '<div>当前版本</div><div>V0.2.1</div>' +
           '<div>开源协议</div><div>MIT License</div>' +
           '<div>源代码</div><div><a href="https://github.com/Xiaolan2333/Xiaolan-CDN" target="_blank" rel="noopener">GitHub · Xiaolan2333/Xiaolan-CDN</a></div>' +
         '</div>' +

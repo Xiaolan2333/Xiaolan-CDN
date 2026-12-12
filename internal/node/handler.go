@@ -153,6 +153,7 @@ var hopByHop = map[string]bool{
 var passHeaders = []string{
 	"Content-Type", "Content-Encoding", "Content-Language", "Content-Disposition",
 	"Cache-Control", "Expires", "ETag", "Last-Modified", "Vary", "Accept-Ranges",
+	"Content-Range", "Set-Cookie",
 	"Location", "Link", "Timing-Allow-Origin", "Content-Security-Policy",
 	"Access-Control-Allow-Origin", "Access-Control-Allow-Headers",
 	"Access-Control-Allow-Methods", "Access-Control-Expose-Headers",
@@ -319,6 +320,46 @@ func ruleTTL(domain *model.DomainConfig, requestPath, rawQuery string) int {
 	return domain.DefaultTTL
 }
 
+// matchRedirectRule 返回第一条命中的站点重定向规则。
+// 域名规则匹配请求 Host；URL 规则匹配 URL 路径，支持与缓存规则相同的 * 通配符语法。
+func matchRedirectRule(r *http.Request, rules []model.RedirectRule) *model.RedirectRule {
+	host := hostOnly(r.Host)
+	for i := range rules {
+		rule := &rules[i]
+		if !rule.Enabled {
+			continue
+		}
+		switch rule.MatchType {
+		case "domain":
+			if strings.EqualFold(host, strings.TrimSuffix(rule.MatchValue, ".")) {
+				return rule
+			}
+		case "url":
+			if matchPattern(rule.MatchValue, r.URL.Path) {
+				return rule
+			}
+		}
+	}
+	return nil
+}
+
+// redirectLocation 生成最终跳转地址；保留参数时把原查询串合并到目标地址。
+func redirectLocation(rule *model.RedirectRule, r *http.Request) string {
+	if !rule.KeepQuery || r.URL.RawQuery == "" {
+		return rule.TargetURL
+	}
+	u, err := url.Parse(rule.TargetURL)
+	if err != nil {
+		return rule.TargetURL
+	}
+	if u.RawQuery == "" {
+		u.RawQuery = r.URL.RawQuery
+	} else {
+		u.RawQuery += "&" + r.URL.RawQuery
+	}
+	return u.String()
+}
+
 func cacheableStatus(code int) bool {
 	switch code {
 	case http.StatusOK, http.StatusNonAuthoritativeInfo, http.StatusNoContent,
@@ -390,6 +431,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	st := domain.Settings
 	ctx := newRequestContext(r)
 	ctx.LogEnabled = st.AccessLog
+
 	if domain.Paused || st.Paused {
 		// 暂停的站点与未绑定域名同等对待：418 且不返回任何页面/信息。
 		h.stats.Errors.Add(1)
@@ -425,6 +467,53 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// WebSocket 透传仍检查暂停、流量上限与强制 HTTPS，但跳过 5 秒盾、
+	// 访问管控、频控、站点重定向、规则引擎和缓存，并在边缘节点直接回源。
+	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		p := serveParams{st: st, reqHeaders: mergeHeaders(st.RequestHeaders, nil),
+			respHeaders: mergeHeaders(st.ResponseHeaders, nil), ctx: ctx,
+			domainName: domain.Name, domainID: domain.ID}
+		h.serveWebSocket(w, r, domain, p)
+		return
+	}
+
+	// 透传模式保留站点暂停、流量上限、强制 HTTPS 与站点重定向检查；
+	// 其余安全防护、规则匹配和缓存全部跳过，只做流式回源。
+	if st.Passthrough {
+		if !viaL2 {
+			if rule := matchRedirectRule(r, domain.RedirectRules); rule != nil {
+				status := rule.StatusCode
+				if status != http.StatusMovedPermanently && status != http.StatusFound {
+					status = http.StatusFound
+				}
+				h.writeSimple(w, r, st, ctx, status, "", "redirect",
+					map[string]string{"Location": redirectLocation(rule, r)})
+				h.recordLog(domain.Name, ctx, status, "redirect", 0, "redirect")
+				return
+			}
+		}
+		p := serveParams{
+			st: st, reqHeaders: mergeHeaders(st.RequestHeaders, nil),
+			respHeaders: mergeHeaders(st.ResponseHeaders, nil), ctx: ctx,
+			domainName: domain.Name, domainID: domain.ID,
+		}
+		h.servePassthrough(w, r, domain, p)
+		return
+	}
+
+	// 5 秒盾 Cookie 必须是 Secure。HTTP 请求下发 Secure Cookie 会被浏览器丢弃，
+	// 反而造成无限挑战；因此盾开启时若当前不是 HTTPS，先 301 到 HTTPS。
+	if st.FiveSecondShield && proto != "https" && !viaL2 {
+		status := st.ForceHTTPSStatus
+		if status != http.StatusMovedPermanently && status != http.StatusFound {
+			status = http.StatusMovedPermanently
+		}
+		location := "https://" + r.Host + r.URL.RequestURI()
+		h.writeSimple(w, r, st, ctx, status, "", "redirect", map[string]string{"Location": location})
+		h.recordLog(domain.Name, ctx, status, "redirect", 0, "shield_https_redirect")
+		return
+	}
+
 	// 5 秒盾：未通过校验的请求返回等待页，5 秒后自动带 Cookie 重试。
 	// 密钥由主控下发并集群共享，多节点间 Cookie 可通用。
 	if st.FiveSecondShield && !viaL2 {
@@ -451,20 +540,26 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.blockRequest(w, r, domain, ctx, "rate_limit")
 		return
 	}
-	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") && !viaL2 {
-		// WebSocket 必须在通过访问管控 / 频控后才能升级。
-		// 5 秒盾不适用于 WS：浏览器不会带 Cookie 重试握手，拦截等于永久不可用。
-		p := serveParams{st: st, reqHeaders: mergeHeaders(st.RequestHeaders, nil),
-			respHeaders: mergeHeaders(st.ResponseHeaders, nil), ctx: ctx, domainName: domain.Name, domainID: domain.ID}
-		h.serveWebSocket(w, r, domain, p)
-		return
+	// 站点级重定向：命中后直接返回，不再进入缓存、分路径回源或源站。
+	// L2 回源请求由边缘节点执行，避免把跳转响应当作普通内容回传。
+	if !viaL2 {
+		if rule := matchRedirectRule(r, domain.RedirectRules); rule != nil {
+			status := rule.StatusCode
+			if status != http.StatusMovedPermanently && status != http.StatusFound {
+				status = http.StatusFound
+			}
+			h.writeSimple(w, r, st, ctx, status, "", "redirect",
+				map[string]string{"Location": redirectLocation(rule, r)})
+			h.recordLog(domain.Name, ctx, status, "redirect", 0, "redirect")
+			return
+		}
 	}
 
 	// 非 GET/HEAD（写方法与预检）：直通源站，不缓存。
 	// 访问管控 / 频控已在上面执行；分路径回源与 Host/SNI 规则在直通链路内
 	// 复用（resolveOriginTarget / originSNIFor），保证与 GET 回源一致。
 	// 规则引擎的 URL 改写/自定义应答只作用于 GET/HEAD，避免改变写请求语义。
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+	if !cacheLookupMethod(r.Method) {
 		p := serveParams{st: st, reqHeaders: mergeHeaders(st.RequestHeaders, nil),
 			respHeaders: mergeHeaders(st.ResponseHeaders, nil), ctx: ctx,
 			domainName: domain.Name, domainID: domain.ID}
@@ -896,6 +991,18 @@ func (h *Handler) serveBypass(w http.ResponseWriter, r *http.Request, domain *mo
 	h.writeResponse(w, r, res.status, responseHeaders(res), res.body, res.size, "BYPASS", 0, p)
 }
 
+// cacheLookupMethod 表示允许进入缓存读取链路的方法。
+// HEAD 可以复用 GET 缓存；其它方法必须直接回源。
+func cacheLookupMethod(method string) bool {
+	return method == http.MethodGet || method == http.MethodHead
+}
+
+// cacheStoreMethod 表示允许写入缓存的方法。
+// HEAD 没有实体正文，不能把空响应体写成缓存对象；因此只缓存 GET 响应。
+func cacheStoreMethod(method string) bool {
+	return method == http.MethodGet
+}
+
 // cacheDecision 判断一次回源响应能否写入缓存。
 // 返回 (是否可缓存, 生效 TTL)。
 //
@@ -906,7 +1013,7 @@ func (h *Handler) serveBypass(w http.ResponseWriter, r *http.Request, domain *mo
 //   - 非 200 响应用 status_ttl；status_ttl=0 表示“明确不缓存错误响应”，
 //     而不是回退到默认 TTL（否则把 404 缓存一小时）。
 func cacheDecision(r *http.Request, res *fetched, ttl, statusTTL int) (bool, int) {
-	if r.Method != http.MethodGet || !cacheableStatus(res.status) {
+	if !cacheStoreMethod(r.Method) || !cacheableStatus(res.status) {
 		return false, 0
 	}
 	effectiveTTL := ttl
@@ -921,10 +1028,14 @@ func cacheDecision(r *http.Request, res *fetched, ttl, statusTTL int) (bool, int
 		return false, 0
 	}
 	cc := strings.ToLower(res.header.Get("Cache-Control"))
+	// Set-Cookie 响应可能携带用户会话或个性化状态，任何情况下都不能缓存，
+	// 即使源站同时声明 Cache-Control: public。
+	if res.header.Get("Set-Cookie") != "" {
+		return false, 0
+	}
 	public := strings.Contains(cc, "public")
 	if !public {
-		if res.header.Get("Set-Cookie") != "" ||
-			strings.Contains(cc, "no-store") || strings.Contains(cc, "private") {
+		if strings.Contains(cc, "no-store") || strings.Contains(cc, "private") {
 			return false, 0
 		}
 		if r.Header.Get("Authorization") != "" || hasForeignCookies(r) {
@@ -1086,17 +1197,96 @@ func isL2Hop(r *http.Request, token string) bool {
 	return hmac.Equal([]byte(got), []byte(want))
 }
 
-// originRouteMatches 匹配分路径回源规则。
+// originRouteMatch 匹配分路径回源规则，并返回命中前缀之后的剩余路径。
 //
-// 前缀语义："/api" 与 "/api/" 等价，同时覆盖目录本身与目录下所有路径；
-// 兼容 glob 习惯写法 "/api/*"（等价于 "/api"）。"regex:" 前缀走正则。
-func originRouteMatches(pattern, requestPath string) bool {
+// 匹配对象是客户端 URL Path（不含 Query），规则按优先级从高到低扫描，
+// 调用方命中第一条即停止。前缀语义带路径边界："/api" 与 "/api/" 等价，
+// 匹配 "/api" 与 "/api/..."，不会匹配 "/apix"；兼容旧写法 "/api/*"。
+// "regex:" 前缀使用正则匹配，路径改写时把正则匹配结束位置之后的路径作为 suffix。
+func originRouteMatch(pattern, requestPath string) (suffix string, ok bool) {
 	if strings.HasPrefix(pattern, "regex:") {
 		re, err := compileCached(strings.TrimPrefix(pattern, "regex:"))
-		return err == nil && re.MatchString(requestPath)
+		if err != nil {
+			return "", false
+		}
+		loc := re.FindStringIndex(requestPath)
+		if loc == nil {
+			return "", false
+		}
+		return requestPath[loc[1]:], true
 	}
-	prefix := strings.TrimSuffix(strings.TrimSuffix(pattern, "/"), "/*")
-	return requestPath == prefix || strings.HasPrefix(requestPath, prefix+"/")
+	prefix := strings.TrimSpace(pattern)
+	prefix = strings.TrimSuffix(prefix, "/*")
+	prefix = strings.TrimRight(prefix, "/")
+	if prefix == "" {
+		return requestPath, true
+	}
+	if requestPath == prefix {
+		return "", true
+	}
+	if strings.HasPrefix(requestPath, prefix+"/") {
+		return requestPath[len(prefix):], true
+	}
+	return "", false
+}
+
+// originEndpoint 只保留回源地址的 scheme://host[:port]，忽略历史配置里可能存在的路径。
+// 分路径回源的路径由 PathRewrite 单独生成，避免把旧地址中的路径重复拼进目标 URL。
+func originEndpoint(base string) string {
+	base = normalizeOriginBase(base)
+	u, err := url.Parse(base)
+	if err == nil && u.Host != "" {
+		return u.Scheme + "://" + u.Host
+	}
+	return base
+}
+
+// originRouteMatches 是 originRouteMatch 的布尔封装，供测试与简单判断使用。
+func originRouteMatches(pattern, requestPath string) bool {
+	_, ok := originRouteMatch(pattern, requestPath)
+	return ok
+}
+
+// normalizeOriginPath 保证路径以 / 开头，并折叠连续斜杠。
+func normalizeOriginPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return "/"
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	var b strings.Builder
+	b.Grow(len(p))
+	prevSlash := false
+	for _, ch := range p {
+		if ch == '/' {
+			if prevSlash {
+				continue
+			}
+			prevSlash = true
+		} else {
+			prevSlash = false
+		}
+		b.WriteRune(ch)
+	}
+	out := b.String()
+	if out == "" {
+		return "/"
+	}
+	return out
+}
+
+// joinOriginPath 把回源路径前缀与匹配后剩余路径拼起来，避免出现双斜杠。
+func joinOriginPath(prefix, suffix string) string {
+	prefix = strings.TrimSpace(prefix)
+	if prefix == "" {
+		return normalizeOriginPath(suffix)
+	}
+	if suffix == "" {
+		return normalizeOriginPath(prefix)
+	}
+	return normalizeOriginPath(strings.TrimRight(prefix, "/") + "/" + strings.TrimLeft(suffix, "/"))
 }
 
 // normalizeOriginBase 补全回源地址的协议并规整尾部斜杠。
@@ -1292,16 +1482,11 @@ func (h *Handler) buildOriginRequest(ctx context.Context, r *http.Request, targe
 		proto = "https"
 	}
 	req.Header.Set("X-Forwarded-Proto", proto)
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		if prior := req.Header.Get("X-Forwarded-For"); prior != "" {
-			req.Header.Set("X-Forwarded-For", prior+", "+host)
-		} else {
-			req.Header.Set("X-Forwarded-For", host)
-		}
-	}
 	for k, v := range p.reqHeaders {
 		req.Header.Set(k, v)
 	}
+	// 回源头必须在自定义请求头之后写入，确保内容始终是访问者 IP。
+	setOriginClientIP(req, r)
 	if viaL2 {
 		// L2 节点按同一域名命中自己的配置与缓存，并带上可验证的跳转标记。
 		// 签名必须基于**实际发给 L2 的** Host 与请求 URI：分路径回源可能改写路径、
@@ -1318,13 +1503,6 @@ func (h *Handler) buildOriginRequest(ctx context.Context, r *http.Request, targe
 		// 访问域名（见 fetchOrigin），Host 与 SNI 保持一致。
 		// 需要按源站地址发送 Host 时，在「回源配置」填写 Host 重写。
 		req.Host = r.Host
-	}
-	if p.st.GeoHeader {
-		geo := "unknown"
-		if p.ctx != nil && p.ctx.Geo != "" {
-			geo = p.ctx.Geo
-		}
-		req.Header.Set("X-Client-Geo", geo)
 	}
 	return req, nil
 }
@@ -1464,33 +1642,48 @@ func setL2Header(w http.ResponseWriter, res *fetched) {
 // 供普通回源（fetchOrigin）与直通回源（servePassthrough）共用：
 // 分路径回源匹配、参数忽略与路径改写在两条链路上必须完全一致。
 func resolveOriginTarget(domain *model.DomainConfig, r *http.Request, p serveParams) (originBase, hostRewrite, uri string) {
-	uri = r.URL.RequestURI()
-	if p.st.OriginParams == "ignore" {
-		uri = r.URL.Path
+	keepQuery := p.st.OriginParams != "ignore"
+	requestPath := r.URL.Path
+	if requestPath == "" {
+		requestPath = "/"
 	}
-	if uri == "" {
-		uri = "/"
+	uri = requestPath
+	if keepQuery && r.URL.RawQuery != "" {
+		uri = requestPath + "?" + r.URL.RawQuery
 	}
 	originBase = domain.Origin
 	hostRewrite = p.st.HostRewrite
 	for i := range domain.OriginRoutes {
 		route := &domain.OriginRoutes[i]
-		if !route.Enabled || !originRouteMatches(route.PathPattern, r.URL.Path) {
+		if !route.Enabled {
+			continue
+		}
+		suffix, matched := originRouteMatch(route.PathPattern, requestPath)
+		if !matched {
 			continue
 		}
 		if route.Origin != "" {
-			originBase = route.Origin
+			originBase = originEndpoint(route.Origin)
 		}
-		if route.HostRewrite != "" {
-			hostRewrite = route.HostRewrite
-		}
+		// 命中规则后，未配置回源 Host 时使用访问者的 Host；
+		// 不沿用域名级的全局 HostRewrite，符合分路径规则的独立语义。
+		hostRewrite = route.HostRewrite
 		if route.PathRewrite != "" {
-			uri = strings.ReplaceAll(route.PathRewrite, "{path}", r.URL.Path)
-			if !strings.HasPrefix(uri, "/") {
-				uri = "/" + uri
+			rewritten := route.PathRewrite
+			if strings.Contains(rewritten, "{path}") {
+				rewritten = strings.ReplaceAll(rewritten, "{path}", requestPath)
+			} else {
+				rewritten = joinOriginPath(rewritten, suffix)
+			}
+			uri = normalizeOriginPath(rewritten)
+			if keepQuery && r.URL.RawQuery != "" {
+				uri += "?" + r.URL.RawQuery
 			}
 		}
 		break
+	}
+	if uri == "" {
+		uri = "/"
 	}
 	return originBase, hostRewrite, uri
 }
@@ -1561,7 +1754,7 @@ func (h *Handler) fetchOrigin(w http.ResponseWriter, ctx context.Context, domain
 func (h *Handler) serveEntry(w http.ResponseWriter, r *http.Request, entry *Entry, cacheStatus string, p serveParams) {
 	if clientNotModified(r, entry.Meta) {
 		hdr := make(http.Header)
-		for _, name := range []string{"ETag", "Cache-Control", "Expires"} {
+		for _, name := range []string{"ETag", "Cache-Control", "Expires", "Set-Cookie"} {
 			if v := entry.Meta.Headers[name]; len(v) > 0 {
 				hdr[name] = v
 			}

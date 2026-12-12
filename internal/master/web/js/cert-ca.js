@@ -115,18 +115,39 @@
   C.pages['cert-ca'] = async () => {
     const box = document.getElementById('cert-ca-content');
     try { await C.loadDomains(); } catch (e) { box.innerHTML = C.errorBlock(e); return; }
-    let certs = [], cfg;
+    let certs = [], cfg, acmeConfigs = {}, activeProvider = 'letsencrypt';
     try { certs = (await C.api('/certificates')).certificates || []; } catch (e) { }
+    let acmeData = {};
     try {
-      cfg = await C.api('/users/me/acme');
+      acmeData = await C.api('/users/me/acme');
+      // 新接口按服务商返回独立配置；兼容旧接口直接返回单条配置。
+      acmeConfigs = acmeData.configs || {};
+      // 不自动猜测 active provider；没有 active 时提示用户显式保存要启用的服务商。
+      activeProvider = acmeData.active_provider || acmeData.provider || '';
+      cfg = acmeConfigs[activeProvider] || acmeData || {};
+      if (!cfg.provider) cfg.provider = activeProvider || Object.keys(acmeConfigs)[0] || 'letsencrypt';
     } catch (e) { box.innerHTML = C.errorBlock(e); return; }
-    const opts = C.domains.map(d => '<option value="' + C.esc(d.name) + '">' + C.esc(d.name) + '</option>').join('');
-    // ACME 通过 HTTP-01 校验，只能签发单域名证书；通配符需 DNS 验证，只能手动上传。
-    const issueOpts = C.domains.filter(d => !d.name.startsWith('*.')).map(d => '<option value="' + C.esc(d.name) + '">' + C.esc(d.name) + '</option>').join('');
+    const allDomainNames = C.domains.map(d => d.name);
+    // ACME 通过 HTTP-01 校验，每个域名单独签发一张证书；通配符需 DNS 验证，只能手动上传。
+    const issueDomainNames = C.domains.filter(d => !d.name.startsWith('*.')).map(d => d.name);
+    const domainPicker = (id, names, emptyText) => {
+      if (!names.length) return '<div class="domain-picker domain-picker-empty">' + C.esc(emptyText || '暂无可选站点') + '</div>';
+      return '<div class="domain-picker" id="' + id + '">' +
+        '<label class="domain-check domain-check-all"><input type="checkbox" data-domain-picker-all="' + id + '"> <b>全选</b>' +
+        '<span class="sub" id="' + id + '-count">已选 0 个</span></label>' +
+        '<div class="domain-check-grid">' + names.map(name =>
+          '<label class="domain-check"><input type="checkbox" data-domain-picker="' + id + '" value="' + C.esc(name) + '">' +
+          '<span>' + C.esc(name) + '</span></label>').join('') + '</div></div>';
+    };
     const providers = [['letsencrypt', "Let's Encrypt（默认，无需 EAB）"], ['zerossl', 'ZeroSSL（需要 EAB）'], ['google', 'Google Trust Services（需要 EAB）']];
+    const providerNames = { letsencrypt: "Let's Encrypt", zerossl: 'ZeroSSL', google: 'Google Trust Services' };
+    const providerName = (id) => providerNames[id] || id || '未启用';
     const keyTypes = [['ECC256', 'ECC256（默认，推荐）'], ['ECC384', 'ECC384'], ['RSA2048', 'RSA2048'], ['RSA4096', 'RSA4096']];
-    const caForm = (prefix, c, title) => '<div class="panel"><div class="panel-title">' + title + '</div><form id="' + prefix + '-ca" class="form-row">' +
-      '<div class="field"><label>CA 服务商</label>' + C.optSel(prefix + '-provider', providers, c.provider) + '</div>' +
+    const caForm = (prefix, c, title) => '<div class="panel"><div class="panel-title">' + title +
+      '<span id="' + prefix + '-ca-active" class="sub" style="margin-left:8px;font-weight:400">当前签发 CA：' + C.esc(providerName(activeProvider)) + '</span></div>' +
+      '<div class="sub" style="margin-bottom:10px">三家 CA 的邮箱、EAB 和账户密钥分别保存；切换服务商不会覆盖其它服务商已保存的 EAB。</div>' +
+      '<form id="' + prefix + '-ca" class="form-row">' +
+      '<div class="field"><label>CA 服务商</label>' + C.optSel(prefix + '-provider', providers, c.provider || activeProvider) + '</div>' +
       '<div class="field"><label>联系邮箱</label><input id="' + prefix + '-email" value="' + C.esc(c.email || '') + '"></div>' +
       '<div class="field"><label>续签时间（天）</label><input id="' + prefix + '-renew" type="number" min="1" max="365" value="' + C.esc(c.renew_days || 60) + '">' +
       '<div class="hint">证书剩余有效期小于该天数时自动续签，默认 60 天。</div></div>' +
@@ -134,24 +155,25 @@
       '<div class="hint">ACME 签发时使用的私钥类型，默认 ECC256；RSA 兼容性更好但体积更大。</div></div>' +
       '<div class="field eab-field"><label>EAB KID</label><input id="' + prefix + '-kid" value="' + C.esc(c.eab_kid || '') + '"></div>' +
       '<div class="field eab-field"><label>EAB HMAC</label><input id="' + prefix + '-hmac" value="' + C.esc(c.eab_hmac || '') + '"></div>' +
-      '<button class="btn primary" type="submit">保存 CA 配置</button></form></div>';
+      '<button class="btn primary" type="submit">保存并设为当前签发 CA</button></form></div>';
 
-    let html = C.head('证书与 CA', '自动签发仅支持单域名（HTTP-01 验证）；通配符证书需手动上传');
-    html += '<div class="panel"><form id="rca-issue" class="form-row"><div class="field"><label>域名（仅单域名）</label><select id="rca-domain">' + issueOpts + '</select>' +
-      '<div class="hint">通配符站点（*.example.com）不在列表中：ACME HTTP-01 无法校验通配符，请用 DNS 验证方式申请后上传。</div></div>' +
-      '<button class="btn primary" type="submit" id="rca-issue-btn">签发 / 续期证书</button></form>' +
-      '<div class="hint" style="margin-top:8px">签发使用「我的 CA 凭据」（每个账号独立，签发前必须先保存：服务商/邮箱/EAB），私钥算法默认 ECC256。' +
+    let html = C.head('证书与 CA', '支持多选批量签发；每个域名独立申请一张 HTTP-01 证书，通配符证书需手动上传');
+    html += '<div class="panel"><form id="rca-issue" class="form-row"><div class="field" style="flex:1 1 100%">' +
+      '<label>域名（可多选）</label>' + domainPicker('rca-issue-domains', issueDomainNames, '没有可自动签发的单域名站点') +
+      '<div class="hint">每个勾选域名会独立提交一个签发任务；通配符站点（*.example.com）不在列表中，因为 ACME HTTP-01 无法校验，请用 DNS 验证方式申请后上传。</div></div>' +
+      '<button class="btn primary" type="submit" id="rca-issue-btn">签发 / 续期所选域名</button></form>' +
+      '<div class="hint" style="margin-top:8px">当前签发 CA：<b id="rca-active-provider">' + C.esc(providerName(activeProvider)) + '</b>。签发使用「我的 CA 凭据」（每个账号独立，签发前必须先保存：服务商/邮箱/EAB），私钥算法默认 ECC256。' +
       '若站点当前是自定义证书，会在 CA 完成验证并签发成功后才替换，签发期间旧证书继续生效。</div>' +
       '<div id="rca-issue-status" class="issue-status" style="display:none"></div></div>';
 
     html += '<div class="panel"><div class="panel-title">自定义 HTTPS 证书</div><form id="rca-custom" class="cert-form"><div class="cert-grid">' +
-      '<div class="field"><label>站点</label><select id="rca-custom-domain">' + opts + '</select>' +
-      '<div class="hint">上传后覆盖该站点当前证书。不校验证书域名与站点是否一致：通配符证书、多域名证书、占位域名证书都可以直接使用，域名是否匹配由浏览器握手时判定。</div></div>' +
+      '<div class="field"><label>站点（可多选）</label>' + domainPicker('rca-custom-domains', allDomainNames, '暂无站点') +
+      '<div class="hint">同一份证书与私钥会应用到所有勾选站点，并覆盖这些站点当前证书。不校验证书域名与站点是否一致：通配符证书、多域名证书、占位域名证书都可以直接使用，域名是否匹配由浏览器握手时判定。</div></div>' +
       '<div class="field"><label>证书 PEM（.crt / .pem）</label><input type="file" id="rca-cert-file" accept=".pem,.crt,.cer">' +
       '<textarea id="rca-cert-pem" rows="5" placeholder="-----BEGIN CERTIFICATE-----" spellcheck="false"></textarea></div>' +
       '<div class="field"><label>私钥 PEM（.key / .pem）</label><input type="file" id="rca-key-file" accept=".pem,.key">' +
       '<textarea id="rca-key-pem" rows="5" placeholder="-----BEGIN PRIVATE KEY-----" spellcheck="false"></textarea></div>' +
-      '</div><div class="cert-actions"><button class="btn primary" type="submit">上传并启用</button>' +
+      '</div><div class="cert-actions"><button class="btn primary" type="submit">上传并应用到所选站点</button>' +
       '<span class="hint">保存后立即下发到所有在线节点；自定义证书不参与 ACME 自动续期，到期前请自行更新。</span></div></form></div>';
 
     html += caForm('my', cfg, '我的 CA 凭据');
@@ -168,11 +190,36 @@
       '<div class="sub" style="margin-top:8px">OCSP 装订按域名在「站点设置 → HTTPS」开启；开启后由主控向 CA 拉取响应并随证书下发到节点。</div></div>';
     box.innerHTML = html;
 
+    const bindDomainPicker = (id) => {
+      const root = document.getElementById(id);
+      if (!root) return () => [];
+      const all = root.querySelector('[data-domain-picker-all]');
+      const boxes = Array.from(root.querySelectorAll('input[data-domain-picker]'));
+      const count = document.getElementById(id + '-count');
+      const sync = () => {
+        const selected = boxes.filter(b => b.checked).length;
+        if (all) {
+          all.checked = boxes.length > 0 && selected === boxes.length;
+          all.indeterminate = selected > 0 && selected < boxes.length;
+        }
+        if (count) count.textContent = '已选 ' + selected + ' 个';
+      };
+      if (all) all.addEventListener('change', () => {
+        boxes.forEach(b => { b.checked = all.checked; });
+        sync();
+      });
+      boxes.forEach(b => b.addEventListener('change', sync));
+      sync();
+      return () => boxes.filter(b => b.checked).map(b => b.value);
+    };
+    const selectedIssueDomains = bindDomainPicker('rca-issue-domains');
+    const selectedCustomDomains = bindDomainPicker('rca-custom-domains');
+
     const issueForm = document.getElementById('rca-issue');
     if (issueForm) issueForm.addEventListener('submit', async (e) => {
       e.preventDefault();
-      const sel = document.getElementById('rca-domain');
-      if (!sel || !sel.value) { C.toast('没有可自动签发的单域名站点', true); return; }
+      const domains = selectedIssueDomains();
+      if (!domains.length) { C.toast('请至少选择一个域名', true); return; }
       const btn = document.getElementById('rca-issue-btn');
       const status = document.getElementById('rca-issue-status');
       const label = btn ? btn.textContent : '';
@@ -180,14 +227,14 @@
       if (status) {
         status.style.display = '';
         status.className = 'issue-status info';
-        status.textContent = '已在后台开始签发，可以关闭或刷新页面，稍后回来查看结果…';
+        status.textContent = '正在提交 ' + domains.length + ' 个域名的签发任务…';
       }
       try {
-        const out = await C.api('/certificates/issue', { method: 'POST', body: { domain: sel.value } });
-        const job = out && out.job;
-        if (!job) throw new Error('未返回签发任务');
-        C.toast('签发任务已提交，正在后台执行');
-        await watchIssueJob(job.id, status);
+        const out = await C.api('/certificates/issue', { method: 'POST', body: { domains } });
+        const jobs = (out && out.jobs) || (out && out.job ? [out.job] : []);
+        if (!jobs.length) throw new Error('未返回签发任务');
+        C.toast('已提交 ' + jobs.length + ' 个签发任务，正在后台执行');
+        await watchIssueJobs(jobs, status);
       } catch (err) {
         if (status) {
           status.className = 'issue-status err';
@@ -199,50 +246,64 @@
       }
     });
 
-    // 轮询后台签发任务；页面关闭后任务照常执行，下次进入页面会自动续上。
-    const watchIssueJob = async (jobID, status) => {
+    // 轮询一批后台签发任务；支持多域名同时签发，并汇总成功/失败数量。
+    const watchIssueJobs = async (initialJobs, status) => {
       const started = Date.now();
-      let last = null;
+      const jobs = new Map();
+      (initialJobs || []).forEach(job => {
+        if (job && job.id) jobs.set(job.id, Object.assign({}, job));
+      });
+      if (!jobs.size) {
+        if (status) {
+          status.className = 'issue-status err';
+          status.textContent = '没有可跟踪的签发任务。';
+        }
+        return;
+      }
       for (;;) {
         await new Promise(r => setTimeout(r, 2500));
-        let job;
-        try {
-          job = await C.api('/certificates/issue/' + encodeURIComponent(jobID));
-        } catch (err) {
-          if (status) {
-            status.className = 'issue-status err';
-            status.textContent = '查询签发状态失败：' + err.message;
+        const pending = Array.from(jobs.values()).filter(job => job.status === 'pending' || job.status === 'running');
+        await Promise.all(pending.map(async (job) => {
+          try {
+            const next = await C.api('/certificates/issue/' + encodeURIComponent(job.id));
+            jobs.set(job.id, next);
+          } catch (err) {
+            jobs.set(job.id, Object.assign({}, job, { poll_error: err.message }));
           }
-          return;
-        }
-        last = job;
+        }));
+        const list = Array.from(jobs.values());
+        const done = list.filter(job => job.status === 'done').length;
+        const failed = list.filter(job => job.status === 'failed').length;
+        const running = list.length - done - failed;
         const elapsed = Math.round((Date.now() - started) / 1000);
-        if (status) {
-          if (job.status === 'pending' || job.status === 'running') {
-            status.className = 'issue-status info';
-            status.textContent = '正在等待 CA 完成 HTTP-01 验证并签发…已等待 ' + elapsed +
-              ' 秒（可以关闭本页面，任务在后台继续）';
-          }
+        if (status && running > 0) {
+          status.className = 'issue-status info';
+          status.textContent = '正在处理签发任务：成功 ' + done + ' 个，失败 ' + failed + ' 个，进行中 ' + running +
+            ' 个 / 共 ' + list.length + ' 个；已等待 ' + elapsed + ' 秒（可以关闭本页面，任务在后台继续）';
         }
-        if (job.status === 'done') {
-          if (status) {
-            status.className = 'issue-status ok';
-            status.textContent = '签发成功' + (job.replaced ? '，已替换原证书' : '') +
-              (job.key_type ? '（私钥 ' + job.key_type + '）' : '') + '，证书已下发到节点。';
+        if (running === 0) {
+          if (failed === 0) {
+            if (status) {
+              status.className = 'issue-status ok';
+              status.textContent = '全部 ' + list.length + ' 个域名签发成功，证书已下发到节点。';
+            }
+            C.toast('批量签发完成');
+            setTimeout(() => C.renderPage('cert-ca'), 900);
+            return;
           }
-          C.toast('证书签发成功');
-          setTimeout(() => C.renderPage('cert-ca'), 900);
+          const detail = list.filter(job => job.status === 'failed')
+            .map(job => (job.domain || job.id) + '：' + (job.error || '未知错误'))
+            .slice(0, 3).join('；');
+          if (status) {
+            status.className = done > 0 ? 'issue-status info' : 'issue-status err';
+            status.textContent = done > 0
+              ? '部分完成：成功 ' + done + ' 个，失败 ' + failed + ' 个。' + detail
+              : '签发失败：' + detail;
+          }
+          C.toast(done > 0 ? '部分域名签发失败' : '证书签发失败', true);
+          if (done > 0) setTimeout(() => C.renderPage('cert-ca'), 1200);
           return;
         }
-        if (job.status === 'failed') {
-          if (status) {
-            status.className = 'issue-status err';
-            status.textContent = '签发失败：' + (job.error || '未知错误') + '（站点原证书未受影响）';
-          }
-          C.toast('证书签发失败', true);
-          return;
-        }
-        // 兜底：任务本身有 10 分钟超时，这里防止极端情况下无限轮询。
         if (elapsed > 660) {
           if (status) {
             status.className = 'issue-status err';
@@ -257,33 +318,31 @@
     //   - 有进行中的任务 → 续上实时进度；
     //   - 否则展示最近一次任务的结果，避免用户刷新后不知道刚才发生了什么。
     const resumeIssueJob = async () => {
-      const sel = document.getElementById('rca-domain');
       const status = document.getElementById('rca-issue-status');
       if (!status) return;
       try {
         const data = await C.api('/certificates/issue');
         const jobs = data.jobs || [];
         if (!jobs.length) return;
-        const active = jobs.find(j => j.status === 'pending' || j.status === 'running');
-        if (active) {
+        const active = jobs.filter(job => job.status === 'pending' || job.status === 'running');
+        if (active.length) {
           status.style.display = '';
           status.className = 'issue-status info';
-          status.textContent = '正在等待 CA 完成 HTTP-01 验证并签发…（可以关闭本页面，任务在后台继续）';
-          await watchIssueJob(active.id, status);
+          status.textContent = '检测到 ' + active.length + ' 个进行中的签发任务，正在恢复进度…';
+          await watchIssueJobs(active, status);
           return;
         }
-        // 没有进行中的任务时，展示最近一次结果（仅当用户当前选中的就是该域名）。
         const latest = jobs[0];
-        if (sel && latest.domain && sel.value && latest.domain !== sel.value) return;
         status.style.display = '';
         if (latest.status === 'done') {
           status.className = 'issue-status ok';
-          status.textContent = '最近一次签发成功' + (latest.replaced ? '，已替换原证书' : '') +
+          status.textContent = '最近一次签发成功：' + (latest.domain || '') +
+            (latest.replaced ? '（已替换原证书）' : '') +
             (latest.key_type ? '（私钥 ' + latest.key_type + '）' : '') + '。';
         } else {
           status.className = 'issue-status err';
-          status.textContent = '最近一次签发失败：' + (latest.error || '未知错误') +
-            '（站点原证书未受影响）';
+          status.textContent = '最近一次签发失败：' + (latest.domain ? latest.domain + '，' : '') +
+            (latest.error || '未知错误') + '（站点原证书未受影响）';
         }
       } catch (_) { /* 忽略：没有历史任务不影响签发 */ }
     };
@@ -304,14 +363,15 @@
     readPEM('rca-key-file', 'rca-key-pem');
     document.getElementById('rca-custom').addEventListener('submit', async (e) => {
       e.preventDefault();
-      const domain = document.getElementById('rca-custom-domain').value;
+      const domains = selectedCustomDomains();
       const certPEM = document.getElementById('rca-cert-pem').value.trim();
       const keyPEM = document.getElementById('rca-key-pem').value.trim();
-      if (!domain) { C.toast('请先选择站点', true); return; }
+      if (!domains.length) { C.toast('请至少选择一个站点', true); return; }
       if (!certPEM || !keyPEM) { C.toast('请填写证书与私钥 PEM', true); return; }
       try {
-        await C.api('/certificates/custom', { method: 'POST', body: { domain, cert_pem: certPEM, key_pem: keyPEM } });
-        C.toast('自定义证书已启用'); await C.renderPage('cert-ca');
+        await C.api('/certificates/custom', { method: 'POST', body: { domains, cert_pem: certPEM, key_pem: keyPEM } });
+        C.toast('自定义证书已应用到 ' + domains.length + ' 个站点');
+        await C.renderPage('cert-ca');
       } catch (err) { C.toast(err.message, true); }
     });
 
@@ -341,18 +401,41 @@
       const f = document.getElementById(prefix + '-ca');
       if (!f) return;
       const sel = document.getElementById(prefix + '-provider');
+      const email = document.getElementById(prefix + '-email');
+      const renew = document.getElementById(prefix + '-renew');
+      const keytype = document.getElementById(prefix + '-keytype');
+      const kid = document.getElementById(prefix + '-kid');
+      const hmac = document.getElementById(prefix + '-hmac');
       const toggle = () => f.querySelectorAll('.eab-field').forEach(el => el.style.display = sel.value === 'letsencrypt' ? 'none' : 'flex');
-      sel.addEventListener('change', toggle); toggle();
+      const fillProvider = () => {
+        const saved = acmeConfigs[sel.value] || {};
+        email.value = saved.email || '';
+        renew.value = saved.renew_days || 60;
+        keytype.value = saved.key_type || 'ECC256';
+        kid.value = saved.eab_kid || '';
+        hmac.value = saved.eab_hmac || '';
+        toggle();
+      };
+      sel.addEventListener('change', fillProvider);
+      fillProvider();
       f.addEventListener('submit', async (e) => {
         e.preventDefault();
+        const provider = sel.value;
+        const body = { provider,
+          email: email.value,
+          renew_days: parseInt(renew.value, 10) || 60,
+          key_type: keytype.value,
+          eab_kid: kid.value,
+          eab_hmac: hmac.value };
         try {
-          await C.api(path, { method: 'PUT', body: { provider: sel.value,
-            email: document.getElementById(prefix + '-email').value,
-            renew_days: parseInt(document.getElementById(prefix + '-renew').value, 10) || 60,
-            key_type: document.getElementById(prefix + '-keytype').value,
-            eab_kid: document.getElementById(prefix + '-kid').value,
-            eab_hmac: document.getElementById(prefix + '-hmac').value } });
-          C.toast('CA 配置已保存');
+          await C.api(path, { method: 'PUT', body });
+          acmeConfigs[provider] = Object.assign({}, acmeConfigs[provider] || {}, body);
+          activeProvider = provider;
+          const hint = document.getElementById(prefix + '-ca-active');
+          if (hint) hint.textContent = '当前签发 CA：' + providerName(provider);
+          const issueHint = document.getElementById('rca-active-provider');
+          if (issueHint) issueHint.textContent = providerName(provider);
+          C.toast('CA 配置已保存，当前签发使用 ' + providerName(provider));
         } catch (err) { C.toast(err.message, true); }
       });
     };

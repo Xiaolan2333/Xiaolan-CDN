@@ -106,14 +106,21 @@ func newGuardedHandler(t *testing.T, settings model.DomainSettings) (*Handler, *
 	return h, cache, &calls, &down
 }
 
-// TestWebSocketRespectsSecurityRules 校验 WebSocket 升级请求同样受访问管控约束。
-// 回归：旧实现把 WS 分支放在安全判定之前，任何 WS 请求都能绕过 deny/频控。
-func TestWebSocketRespectsSecurityRules(t *testing.T) {
+// TestWebSocketBypassesSecurityAndL2 校验 WebSocket 透传不经过安全规则、
+// 5 秒盾或站点重定向，并且始终在边缘节点直接回源，不通过 L2 转发。
+func TestWebSocketBypassesSecurityAndL2(t *testing.T) {
 	st := model.DefaultDomainSettings()
+	st.FiveSecondShield = true
+	st.ForceHTTPS = true
+	st.L2Enabled = true
+	st.L2NodeID = "l2-node"
 	h, _, _, _ := newGuardedHandler(t, st)
 
+	var originCalled atomic.Bool
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusSwitchingProtocols)
+		originCalled.Store(true)
+		w.Header().Set("X-Origin", "1")
+		_, _ = w.Write([]byte("ws-origin"))
 	}))
 	t.Cleanup(origin.Close)
 
@@ -124,17 +131,27 @@ func TestWebSocketRespectsSecurityRules(t *testing.T) {
 			Conditions: []model.Condition{{Field: "path", Op: "prefix", Value: "/ws"}},
 			Actions:    []model.Action{{Type: "deny"}},
 		}},
+		RedirectRules: []model.RedirectRule{{
+			ID: 1, DomainID: 1, MatchType: "url", MatchValue: "/ws",
+			TargetURL: "https://redirect.example/", StatusCode: http.StatusFound, Enabled: true,
+		}},
 	}
 	h.configs.store(&model.Snapshot{Version: 2, ShieldKey: "test-shield-key",
 		Domains: []model.DomainConfig{*domain}})
 
-	req := httptest.NewRequest(http.MethodGet, "http://static.test/ws", nil)
+	req := httptest.NewRequest(http.MethodGet, "https://static.test/ws", nil)
 	req.Header.Set("Upgrade", "websocket")
 	req.Header.Set("Connection", "Upgrade")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("被安全规则拦截的 WS 请求应返回 403，实际 %d", rec.Code)
+	if rec.Code == http.StatusForbidden || rec.Code == http.StatusFound || rec.Code == http.StatusServiceUnavailable {
+		t.Fatalf("WebSocket 不应触发安全规则、重定向或 5 秒盾，实际 %d", rec.Code)
+	}
+	if !originCalled.Load() {
+		t.Fatal("WebSocket 应直接回源")
+	}
+	if got := rec.Header().Get("X-Origin"); got != "1" {
+		t.Fatalf("响应未来自直连源站: %q", got)
 	}
 }
 
@@ -316,7 +333,7 @@ func TestFiveSecondShield(t *testing.T) {
 	st.FiveSecondShield = true
 	h, _, _, _ := newGuardedHandler(t, st)
 
-	req := httptest.NewRequest(http.MethodGet, "http://static.test/page?x=1", nil)
+	req := httptest.NewRequest(http.MethodGet, "https://static.test/page?x=1", nil)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusServiceUnavailable {
@@ -336,9 +353,12 @@ func TestFiveSecondShield(t *testing.T) {
 	if len(cookies) == 0 {
 		t.Fatal("5 秒盾应下发验证 Cookie")
 	}
+	if !cookies[0].Secure {
+		t.Fatal("5 秒盾验证 Cookie 必须带 Secure")
+	}
 
 	// 关键：刚拿到 503 立刻重试必须仍被拦截，否则自动化客户端可绕过等待。
-	pass := httptest.NewRequest(http.MethodGet, "http://static.test/page?x=1", nil)
+	pass := httptest.NewRequest(http.MethodGet, "https://static.test/page?x=1", nil)
 	for _, c := range cookies {
 		pass.AddCookie(c)
 	}
@@ -357,11 +377,29 @@ func TestFiveSecondShield(t *testing.T) {
 	}
 }
 
+func TestFiveSecondShieldRedirectsHTTPToHTTPS(t *testing.T) {
+	st := model.DefaultDomainSettings()
+	st.FiveSecondShield = true
+	h, _, _, _ := newGuardedHandler(t, st)
+	req := httptest.NewRequest(http.MethodGet, "http://static.test/page?x=1", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusMovedPermanently {
+		t.Fatalf("5 秒盾下 HTTP 请求应 301 到 HTTPS，实际 %d", rec.Code)
+	}
+	if got := rec.Header().Get("Location"); got != "https://static.test/page?x=1" {
+		t.Fatalf("跳转地址错误: %q", got)
+	}
+	if len(rec.Result().Cookies()) != 0 {
+		t.Fatal("HTTP 响应不应下发盾 Cookie")
+	}
+}
+
 func TestFiveSecondShieldRejectsBadCookie(t *testing.T) {
 	st := model.DefaultDomainSettings()
 	st.FiveSecondShield = true
 	h, _, _, _ := newGuardedHandler(t, st)
-	req := httptest.NewRequest(http.MethodGet, "http://static.test/page", nil)
+	req := httptest.NewRequest(http.MethodGet, "https://static.test/page", nil)
 	req.AddCookie(&http.Cookie{Name: shieldCookie, Value: "9999999999.forged"})
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)

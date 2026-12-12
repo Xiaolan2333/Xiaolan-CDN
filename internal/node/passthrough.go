@@ -10,19 +10,10 @@ import (
 	"github.com/Xiaolan2333/Xiaolan-CDN/internal/model"
 )
 
-// passthroughMethods 是允许直通源站的非缓存方法。
-var passthroughMethods = map[string]bool{
-	http.MethodPost:    true,
-	http.MethodPut:     true,
-	http.MethodPatch:   true,
-	http.MethodDelete:  true,
-	http.MethodOptions: true,
-}
-
-// methodAllowed 判断数据面是否接受该方法：GET/HEAD 走缓存链路，
-// 写方法与预检（POST/PUT/PATCH/DELETE/OPTIONS）直通源站，其余方法拒绝。
+// methodAllowed 判断数据面是否接受该方法。
+// GET/HEAD 进入缓存链路；其余非空 HTTP 方法一律直通源站，不读取或写入缓存。
 func methodAllowed(method string) bool {
-	return method == http.MethodGet || method == http.MethodHead || passthroughMethods[method]
+	return strings.TrimSpace(method) != ""
 }
 
 // countingReadCloser 统计响应体字节数（用于访问日志与统计）。
@@ -39,12 +30,12 @@ func (c *countingReadCloser) Read(p []byte) (int, error) {
 
 func (c *countingReadCloser) Close() error { return c.rc.Close() }
 
-// servePassthrough 把 POST/PUT/PATCH/DELETE/OPTIONS 请求直通源站。
+// servePassthrough 把非 GET/HEAD 请求直通源站，不读取或写入缓存。
 //
 // 与 GET 链路共用分路径回源与 Host/SNI 规则（resolveOriginTarget /
 // originSNIFor），但：
 //   - 不查、不写缓存；
-//   - 方法、请求体、请求头原样透传（ReverseProxy 流式转发）；
+//   - 方法、请求体、请求头原样透传；不检查缓存；
 //   - FlushInterval=-1 每次写入立即刷出，SSE / 流式响应可用；
 //   - 3xx 原样透传（Transport 不跟随重定向），符合写请求语义；
 //   - 不经过 L2 节点：写请求不参与 L2 缓存/签名链路，直连源站。
@@ -64,7 +55,10 @@ func (h *Handler) servePassthrough(w http.ResponseWriter, r *http.Request, domai
 	proxy := &httputil.ReverseProxy{
 		Transport:     h.originClient(originSNIFor(r, originBase, hostRewrite), p).Transport,
 		FlushInterval: -1,
-		Director: func(req *http.Request) {
+		// 使用 Rewrite 而非 Director：ReverseProxy 不会在之后自动追加
+		// RemoteAddr，X-Forwarded-For 才能严格等于解析出的访问者 IP。
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			req := pr.Out
 			req.URL.Scheme = target.Scheme
 			req.URL.Host = target.Host
 			req.URL.Path = target.Path
@@ -84,6 +78,8 @@ func (h *Handler) servePassthrough(w http.ResponseWriter, r *http.Request, domai
 			for k, v := range p.reqHeaders {
 				req.Header.Set(k, v)
 			}
+			// 写请求/预检直通源站时同样携带真实访问者 IP。
+			setOriginClientIP(req, pr.In)
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			status = resp.StatusCode

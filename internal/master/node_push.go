@@ -26,6 +26,7 @@ import (
 //	POST /_admin/prefetch  推送预热任务（见 prefetch.go）
 //
 // 轮询成功即视为节点在线，失败标记离线，无需节点主动心跳。
+// 网络要求：主控必须能入站访问节点管理面端口；详见 docs/node-control-plane.md。
 
 // nodeState 是节点 /_admin/state 的响应体。
 type nodeState struct {
@@ -179,7 +180,7 @@ func (s *Server) pollNode(ctx context.Context, n model.Node, snap *model.Snapsho
 	// 配置推送：快照生成失败（通常是 MySQL 瞬时抖动）时跳过本轮，
 	// 下一轮会自动重试，不影响节点继续用旧配置服务。
 	if snapErr != nil {
-		s.log.Printf("生成配置快照失败，跳过本轮配置推送: %v", snapErr)
+		s.log.Printf("生成配置快照失败，本轮仅推送缓存限制；域名设置、回源规则、证书等配置未下发，下一轮将自动重试: %v", snapErr)
 		return
 	}
 	if snap == nil {

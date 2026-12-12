@@ -164,6 +164,69 @@
   CDN.applyUser = applyUser;
   CDN.showLogin = showLogin;
 
+  // 任一弹窗打开时锁定背景滚动，避免移动端在弹窗下方误滚动页面。
+  (() => {
+    const overlays = Array.from(document.querySelectorAll('.login-overlay'));
+    if (!overlays.length) return;
+    const syncLock = () => {
+      const open = overlays.some(el => el.style.display && el.style.display !== 'none');
+      document.body.classList.toggle('modal-open', open);
+    };
+    overlays.forEach(el => {
+      new MutationObserver(syncLock).observe(el, { attributes: true, attributeFilter: ['style'] });
+    });
+    syncLock();
+  })();
+
+  // 移动端导航：窄屏下将侧栏收起为抽屉，避免导航占用首屏空间。
+  (() => {
+    const nav = document.getElementById('nav');
+    const topbar = document.querySelector('.topbar');
+    const brand = topbar && topbar.querySelector('.brand');
+    if (!nav || !brand) return;
+
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'mobile-nav-toggle';
+    toggle.setAttribute('aria-label', '打开导航菜单');
+    toggle.setAttribute('aria-controls', 'nav');
+    toggle.setAttribute('aria-expanded', 'false');
+    toggle.innerHTML = '<span></span><span></span><span></span>';
+    brand.insertBefore(toggle, brand.firstChild);
+
+    const backdrop = document.createElement('div');
+    backdrop.className = 'nav-backdrop';
+    backdrop.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(backdrop);
+
+    const isMobile = () => window.matchMedia('(max-width: 760px)').matches;
+    const setOpen = (open) => {
+      if (!isMobile()) open = false;
+      nav.classList.toggle('open', open);
+      document.body.classList.toggle('nav-open', open);
+      toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+      toggle.setAttribute('aria-label', open ? '关闭导航菜单' : '打开导航菜单');
+      if (open) {
+        const active = nav.querySelector('a.active') || nav.querySelector('a');
+        if (active) setTimeout(() => active.focus(), 60);
+      }
+    };
+
+    toggle.addEventListener('click', () => setOpen(!nav.classList.contains('open')));
+    backdrop.addEventListener('click', () => setOpen(false));
+    nav.addEventListener('click', (e) => {
+      if (e.target && e.target.closest && e.target.closest('a')) setOpen(false);
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && nav.classList.contains('open')) {
+        setOpen(false);
+        toggle.focus();
+      }
+    });
+    window.addEventListener('resize', () => { if (!isMobile()) setOpen(false); });
+  })();
+
+
   CDN.verifyToken = async () => {
     try {
       applyUser(await CDN.api('/auth/me'));
@@ -182,6 +245,48 @@
     const slash = path.lastIndexOf('/');
     return slash > 0 ? path.slice(0, slash) : '';
   })();
+
+  // 给所有数据表加统一的横向滚动容器，移动端表格不会被压缩到不可读。
+  (() => {
+    const applyTableWidth = (table) => {
+      const cols = Number(table.dataset.cols) || 0;
+      if (cols > 2 && window.matchMedia('(max-width: 760px)').matches) {
+        table.style.minWidth = Math.min(1180, Math.max(540, cols * 118)) + 'px';
+      } else {
+        table.style.removeProperty('min-width');
+      }
+    };
+    const enhanceTables = () => {
+      document.querySelectorAll('table').forEach((table) => {
+        if (!table.dataset.cols) {
+          const cols = table.querySelectorAll('thead th').length ||
+            (table.rows && table.rows[0] ? table.rows[0].cells.length : 0);
+          table.dataset.cols = String(cols || 1);
+        }
+        applyTableWidth(table);
+        const parent = table.parentElement;
+        if (parent && parent.classList.contains('table-scroll')) {
+          parent.tabIndex = Number(table.dataset.cols) > 2 ? 0 : -1;
+          return;
+        }
+        const wrap = document.createElement('div');
+        wrap.className = 'table-scroll';
+        wrap.tabIndex = Number(table.dataset.cols) > 2 ? 0 : -1;
+        parent.insertBefore(wrap, table);
+        wrap.appendChild(table);
+      });
+    };
+    let scheduled = false;
+    const scheduleEnhance = () => {
+      if (scheduled) return;
+      scheduled = true;
+      requestAnimationFrame(() => { scheduled = false; enhanceTables(); });
+    };
+    new MutationObserver(scheduleEnhance).observe(document.body, { childList: true, subtree: true });
+    window.addEventListener('resize', scheduleEnhance);
+    enhanceTables();
+  })();
+
   CDN.renderPage = async (name) => {
     if (name !== CDN.page) {
       location.href = (CDN.basePath || '') + '/' + name + '.html';

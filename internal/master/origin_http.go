@@ -3,6 +3,8 @@ package master
 import (
 	"errors"
 	"net/http"
+	"net/url"
+	"regexp"
 	"strings"
 
 	"github.com/Xiaolan2333/Xiaolan-CDN/internal/model"
@@ -19,10 +21,25 @@ func validateOriginRouteInput(route *model.OriginRoute) error {
 	if route.PathPattern == "" {
 		return errors.New("路径匹配不能为空")
 	}
+	if strings.HasPrefix(route.PathPattern, "regex:") {
+		if _, err := regexp.Compile(strings.TrimPrefix(route.PathPattern, "regex:")); err != nil {
+			return errors.New("路径正则表达式无效: " + err.Error())
+		}
+	} else if !strings.HasPrefix(route.PathPattern, "/") {
+		return errors.New("前缀匹配必须从 / 开始")
+	}
+	route.PathRewrite = strings.TrimSpace(route.PathRewrite)
+	if route.PathRewrite != "" && !strings.Contains(route.PathRewrite, "{path}") && !strings.HasPrefix(route.PathRewrite, "/") {
+		route.PathRewrite = "/" + route.PathRewrite
+	}
 	route.Origin = strings.TrimSpace(route.Origin)
 	if route.Origin != "" {
 		if err := validateOrigin(route.Origin); err != nil {
 			return errors.New("回源地址" + err.Error())
+		}
+		u, _ := url.Parse(route.Origin)
+		if u != nil && ((u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "") {
+			return errors.New("回源地址只填写 scheme://host[:port]，路径请配置到回源路径前缀")
 		}
 	}
 	route.HostRewrite = strings.TrimSpace(route.HostRewrite)

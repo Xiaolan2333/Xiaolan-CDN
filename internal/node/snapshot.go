@@ -45,13 +45,24 @@ func buildSnapshotIndex(snap *model.Snapshot) *snapshotIndex {
 	return idx
 }
 
+// wildcardHostMatch 显式校验通配符匹配边界，避免后缀相似域名误命中。
+// suffix 形如 ".example.com"，要求前缀至少包含一个非空 label。
+func wildcardHostMatch(host, suffix string) bool {
+	if suffix == "" || !strings.HasSuffix(host, suffix) || len(host) <= len(suffix) {
+		return false
+	}
+	prefix := strings.TrimSuffix(host, suffix)
+	return prefix != "" && !strings.HasPrefix(prefix, ".") &&
+		!strings.HasSuffix(prefix, ".") && !strings.Contains(prefix, "..")
+}
+
 // lookup 精确匹配优先，其次匹配通配符站点。
 func (idx *snapshotIndex) lookup(host string) *model.DomainConfig {
 	if d, ok := idx.exact[host]; ok {
 		return d
 	}
 	for _, w := range idx.wildcards {
-		if strings.HasSuffix(host, w.suffix) {
+		if wildcardHostMatch(host, w.suffix) {
 			return w.domain
 		}
 	}

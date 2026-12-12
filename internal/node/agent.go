@@ -163,10 +163,12 @@ func (c *ConfigClient) ShieldKey() string {
 // index 返回当前快照索引（含精确域名表与节点表），可能为 nil。
 func (c *ConfigClient) index() *snapshotIndex { return c.current.Load() }
 
-// store 原子替换配置快照并重建索引，同时落盘供重启后离线使用。
+// store 先把配置快照原子落盘，再替换内存索引。
+// 这样进程在落盘与内存切换之间崩溃时，重启最多回到旧版本；
+// 不会出现内存已经切到新版本、磁盘却仍旧版本导致的静默回滚。
 func (c *ConfigClient) store(snap *model.Snapshot) {
-	c.current.Store(buildSnapshotIndex(snap))
 	c.persist(snap)
+	c.current.Store(buildSnapshotIndex(snap))
 }
 
 // validateNodeIDChars 校验配置里的节点 ID 字符集。

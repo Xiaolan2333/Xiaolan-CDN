@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -41,6 +42,7 @@ type Server struct {
 	pollFailures *pollFailureTracker // 节点连续轮询失败计数，用于离线判定
 	lastSnap     atomic.Value        // *model.Snapshot，快照构建失败时的回落
 	issueJobs    *issueJobStore      // ACME 后台签发任务
+	dnsEvalMu    sync.Mutex          // DNS 容灾检测/切换状态串行化，防止并发评估竞态
 }
 
 // NewServer 创建主控 HTTP 服务。
@@ -187,6 +189,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/domains/{id}/origin-routes", s.authMiddleware(s.listOriginRoutes))
 	mux.HandleFunc("POST /api/v1/domains/{id}/origin-routes", s.authMiddleware(s.createOriginRoute))
 	mux.HandleFunc("DELETE /api/v1/origin-routes/{id}", s.authMiddleware(s.deleteOriginRoute))
+	mux.HandleFunc("GET /api/v1/domains/{id}/redirects", s.authMiddleware(s.listRedirectRules))
+	mux.HandleFunc("POST /api/v1/domains/{id}/redirects", s.authMiddleware(s.createRedirectRule))
+	mux.HandleFunc("DELETE /api/v1/redirects/{id}", s.authMiddleware(s.deleteRedirectRule))
 	mux.HandleFunc("GET /api/v1/logs", s.authMiddleware(s.listLogs))
 	mux.HandleFunc("GET /api/v1/purge", s.authMiddleware(s.listPurge))
 	mux.HandleFunc("POST /api/v1/purge", s.authMiddleware(s.createPurge))
@@ -320,21 +325,20 @@ func (s *Server) nodeOnly(next http.HandlerFunc) http.HandlerFunc {
 // 不接受"自报 ID + 任意字符串"的注册，否则攻击者可以创建节点，
 // 再通过 /api/v1/config 拉走全部站点的证书私钥。
 //
-// 错误信息区分「节点不存在」与「令牌不匹配」，否则部署时只有一个
-// 笼统的 401，无法判断是忘了在面板创建节点还是复制错了令牌。
+// 无论节点不存在、缺少凭据还是令牌不匹配，都返回同一条 401，
+// 避免攻击者通过枚举节点 ID 判断哪些节点已注册。
 func (s *Server) registerAuth(next http.HandlerFunc) http.HandlerFunc {
+	const invalidCredentials = "节点凭据无效"
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := r.Header.Get("X-Node-ID")
 		token := r.Header.Get("X-Node-Token")
 		if id == "" || token == "" {
-			writeErr(w, http.StatusUnauthorized,
-				"缺少 X-Node-ID 或 X-Node-Token 请求头")
+			writeErr(w, http.StatusUnauthorized, invalidCredentials)
 			return
 		}
 		expected, err := s.store.GetNodeToken(r.Context(), id)
 		if errors.Is(err, sql.ErrNoRows) {
-			writeErr(w, http.StatusUnauthorized,
-				fmt.Sprintf("节点 %s 未在主控注册，请先在「节点控制 → 添加节点」创建，并把令牌写入节点配置的 token 字段", id))
+			writeErr(w, http.StatusUnauthorized, invalidCredentials)
 			return
 		}
 		if err != nil {
@@ -343,8 +347,7 @@ func (s *Server) registerAuth(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if !equalSecret(token, expected) {
-			writeErr(w, http.StatusUnauthorized,
-				fmt.Sprintf("节点 %s 的令牌不匹配：请把主控「节点控制」中显示的令牌原样填入节点配置的 token 字段（或 CDN_NODE_TOKEN）", id))
+			writeErr(w, http.StatusUnauthorized, invalidCredentials)
 			return
 		}
 		next(w, r)

@@ -1,6 +1,7 @@
 package master
 
 import (
+	"context"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -19,6 +20,37 @@ import (
 	"github.com/Xiaolan2333/Xiaolan-CDN/internal/model"
 )
 
+type acmeConfigsResponse struct {
+	ACMEConfig
+	ActiveProvider string                `json:"active_provider"`
+	Configs        map[string]ACMEConfig `json:"configs"`
+}
+
+// buildACMEConfigsResponse 返回当前启用的 CA 配置以及三家服务商的独立配置。
+// account_key 是服务端内部账户密钥，不通过控制台 API 下发。
+func (s *Server) buildACMEConfigsResponse(ctx context.Context, userID int64) (acmeConfigsResponse, error) {
+	configs, activeProvider, err := s.store.ListACMEConfigs(ctx, userID)
+	if err != nil {
+		return acmeConfigsResponse{}, err
+	}
+	byProvider := make(map[string]ACMEConfig, len(configs))
+	for _, cfg := range configs {
+		cfg.AccountKey = ""
+		byProvider[cfg.Provider] = cfg
+	}
+	active := byProvider[activeProvider]
+	if active.Provider == "" && len(byProvider) == 0 {
+		// 完全没有配置时读取空配置用于返回；存在配置但没有 active 时
+		// 保持 activeProvider 为空，让前端提示用户显式选择并保存。
+		active, err = s.store.GetACMEConfig(ctx, userID)
+		if err != nil {
+			return acmeConfigsResponse{}, err
+		}
+		active.AccountKey = ""
+	}
+	return acmeConfigsResponse{ACMEConfig: active, ActiveProvider: activeProvider, Configs: byProvider}, nil
+}
+
 func (s *Server) acmeChallenge(w http.ResponseWriter, r *http.Request) {
 	token := r.PathValue("token")
 	response, err := s.store.GetChallenge(r.Context(), token)
@@ -32,13 +64,12 @@ func (s *Server) acmeChallenge(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) getMyACME(w http.ResponseWriter, r *http.Request) {
 	u := mustUser(r)
-	cfg, err := s.store.GetACMEConfig(r.Context(), u.ID)
+	resp, err := s.buildACMEConfigsResponse(r.Context(), u.ID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	cfg.AccountKey = ""
-	writeJSON(w, http.StatusOK, cfg)
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) putMyACME(w http.ResponseWriter, r *http.Request) {
@@ -63,12 +94,12 @@ func (s *Server) getUserACME(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	cfg, err := s.store.GetACMEConfig(r.Context(), id)
+	resp, err := s.buildACMEConfigsResponse(r.Context(), id)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, cfg)
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) putUserACME(w http.ResponseWriter, r *http.Request) {
@@ -113,68 +144,146 @@ func (s *Server) resolveDomain(w http.ResponseWriter, r *http.Request, raw strin
 	return domain, true
 }
 
+// resolveDomains 解析并校验一批域名；任一域名无效时不返回部分结果。
+// 返回结果按解析后的域名 ID 去重，避免同一个站点因名称/ID 混传被重复处理。
+func (s *Server) resolveDomains(w http.ResponseWriter, r *http.Request, raws []string) ([]model.Domain, bool) {
+	seen := make(map[int64]bool)
+	domains := make([]model.Domain, 0, len(raws))
+	for _, raw := range raws {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		domain, ok := s.resolveDomain(w, r, raw)
+		if !ok {
+			return nil, false
+		}
+		if seen[domain.ID] {
+			continue
+		}
+		seen[domain.ID] = true
+		domains = append(domains, domain)
+	}
+	if len(domains) == 0 {
+		writeErr(w, http.StatusBadRequest, "请至少选择一个域名")
+		return nil, false
+	}
+	return domains, true
+}
+
+// requestedDomainValues 兼容新旧请求格式：优先读取 domains 数组，同时保留
+// 旧的单 domain 字段；两者同时出现时合并去重。
+func requestedDomainValues(domains []string, single string) []string {
+	out := make([]string, 0, len(domains)+1)
+	seen := make(map[string]bool)
+	for _, raw := range append(append([]string(nil), domains...), single) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || seen[raw] {
+			continue
+		}
+		seen[raw] = true
+		out = append(out, raw)
+	}
+	return out
+}
+
 func (s *Server) issueCert(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Domain      string `json:"domain"`
-		Synchronous bool   `json:"synchronous"` // 兼容脚本/测试，仍然同步等待
+		Domain      string   `json:"domain"`
+		Domains     []string `json:"domains"`
+		Synchronous bool     `json:"synchronous"` // 兼容脚本/测试，仍然同步等待
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	domain, ok := s.resolveDomain(w, r, req.Domain)
+	rawDomains := requestedDomainValues(req.Domains, req.Domain)
+	domains, ok := s.resolveDomains(w, r, rawDomains)
 	if !ok {
 		return
 	}
-	// ACME 只支持 HTTP-01，无法校验通配符域名（需要 DNS-01）；通配符证书必须手动上传。
-	if strings.HasPrefix(domain.Name, "*.") {
-		writeErr(w, http.StatusBadRequest,
-			"通配符域名无法通过 HTTP-01 自动签发，请使用 DNS 验证方式申请证书后在「自定义 HTTPS 证书」中上传")
-		return
+	// 先校验全部域名再启动任务：ACME 只支持 HTTP-01，无法校验通配符域名。
+	// 任一域名不合法时整批拒绝，避免用户误以为所有站点都已提交。
+	for _, domain := range domains {
+		if strings.HasPrefix(domain.Name, "*.") {
+			writeErr(w, http.StatusBadRequest,
+				"通配符域名 "+domain.Name+" 无法通过 HTTP-01 自动签发，请使用 DNS 验证方式申请证书后在「自定义 HTTPS 证书」中上传")
+			return
+		}
 	}
-	// 记录签发前的证书来源，用于告知前端是否替换了自定义证书。
-	hadCustom := false
-	if info, _, _, err := s.store.GetCertificateInfo(r.Context(), domain.ID); err == nil {
-		hadCustom = info.Source == model.CertIssuerCustom
-	}
-	// 未归属（owner_id=0）的站点按约定属于管理员（创建表单里 0=管理员）。
-	// 管理员对其发起签发时自动把站点归属到当前管理员账号：
-	// 「我的 CA 凭据」与后续自动续签都归于同一账号，避免
-	// 「归属用户未配置 CA」的困扰，也不需要手工迁移归属。
-	// 只对 owner_id=0 生效，不会碰已归属给其它用户的站点。
 	u := mustUser(r)
-	if domain.OwnerID == 0 && u.IsAdmin() && u.ID > 0 {
-		if err := s.store.AdoptDomain(r.Context(), domain.ID, u.ID); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		domain.OwnerID = u.ID
-		s.log.Printf("[acme] 站点 %s 无归属（owner_id=0），已自动归属到执行签发的管理员 %s（用户 #%d）",
-			domain.Name, u.Username, u.ID)
+	type preparedIssue struct {
+		domain    model.Domain
+		hadCustom bool
 	}
+	prepared := make([]preparedIssue, 0, len(domains))
+	for _, domain := range domains {
+		// 记录签发前的证书来源，用于告知前端是否替换了自定义证书。
+		hadCustom := false
+		if info, _, _, err := s.store.GetCertificateInfo(r.Context(), domain.ID); err == nil {
+			hadCustom = info.Source == model.CertIssuerCustom
+		}
+		// 未归属（owner_id=0）的站点按约定属于管理员（创建表单里 0=管理员）。
+		// 管理员对其发起签发时自动把站点归属到当前管理员账号。
+		if domain.OwnerID == 0 && u.IsAdmin() && u.ID > 0 {
+			if err := s.store.AdoptDomain(r.Context(), domain.ID, u.ID); err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			domain.OwnerID = u.ID
+			s.log.Printf("[acme] 站点 %s 无归属（owner_id=0），已自动归属到执行签发的管理员 %s（用户 #%d）",
+				domain.Name, u.Username, u.ID)
+		}
+		prepared = append(prepared, preparedIssue{domain: domain, hadCustom: hadCustom})
+	}
+
 	if req.Synchronous {
-		if err := s.issueCertificate(r.Context(), domain); err != nil {
-			s.log.Printf("签发证书 %s 失败: %v", domain.Name, err)
-			writeErr(w, http.StatusBadGateway, err.Error())
+		results := make([]map[string]any, 0, len(prepared))
+		for _, item := range prepared {
+			if err := s.issueCertificate(r.Context(), item.domain); err != nil {
+				s.log.Printf("签发证书 %s 失败: %v", item.domain.Name, err)
+				results = append(results, map[string]any{"domain": item.domain.Name, "status": "failed", "error": err.Error()})
+				continue
+			}
+			cfg, _ := s.store.GetACMEConfig(r.Context(), item.domain.OwnerID)
+			results = append(results, map[string]any{
+				"domain": item.domain.Name, "status": "issued",
+				"key_type": NormalizeCertKeyType(cfg.KeyType), "replaced": item.hadCustom,
+			})
+		}
+		if len(results) == 1 {
+			one := results[0]
+			if one["status"] == "failed" {
+				writeErr(w, http.StatusBadGateway, fmt.Sprint(one["error"]))
+				return
+			}
+			one["status"] = "issued"
+			writeJSON(w, http.StatusOK, one)
 			return
 		}
-		cfg, _ := s.store.GetACMEConfig(r.Context(), domain.OwnerID)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"status": "issued", "domain": domain.Name,
-			"key_type": NormalizeCertKeyType(cfg.KeyType), "replaced": hadCustom,
-		})
+		writeJSON(w, http.StatusOK, map[string]any{"status": "completed", "results": results})
 		return
 	}
-	// 默认异步：同一域名已有进行中的任务时直接复用，避免重复下单。
-	if id, ok := s.issueJobs.activeForDomain(domain.ID); ok {
-		if job, found := s.issueJobs.get(id); found {
-			writeJSON(w, http.StatusAccepted, map[string]any{"job": job, "reused": true})
-			return
+
+	jobs := make([]IssueJob, 0, len(prepared))
+	reusedCount := 0
+	for _, item := range prepared {
+		// 同一域名已有进行中的任务时直接复用，避免重复下单。
+		if id, reused := s.issueJobs.activeForDomain(item.domain.ID); reused {
+			if job, found := s.issueJobs.get(id); found {
+				jobs = append(jobs, job)
+				reusedCount++
+				continue
+			}
 		}
+		jobs = append(jobs, s.startIssueJob(item.domain, item.hadCustom))
 	}
-	job := s.startIssueJob(domain, hadCustom)
-	// 202 表示已受理、尚未完成。前端据此改为轮询任务状态。
-	writeJSON(w, http.StatusAccepted, map[string]any{"job": job})
+	resp := map[string]any{"jobs": jobs, "reused": reusedCount > 0}
+	if len(jobs) == 1 {
+		// 兼容旧版单域名客户端。
+		resp["job"] = jobs[0]
+	}
+	writeJSON(w, http.StatusAccepted, resp)
 }
 
 // getIssueJob 返回单个签发任务的状态，供前端轮询。
@@ -260,38 +369,49 @@ func parseCustomCertificate(certPEM, keyPEM, domain string) (time.Time, error) {
 	return leaf.NotAfter, nil
 }
 
-// saveCustomCert 上传自定义证书，覆盖该域名的 ACME 证书并立即下发到节点。
+// saveCustomCert 上传自定义证书，批量覆盖所选站点的当前证书并立即下发到节点。
 func (s *Server) saveCustomCert(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Domain  string `json:"domain"`
-		CertPEM string `json:"cert_pem"`
-		KeyPEM  string `json:"key_pem"`
+		Domain  string   `json:"domain"`
+		Domains []string `json:"domains"`
+		CertPEM string   `json:"cert_pem"`
+		KeyPEM  string   `json:"key_pem"`
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	domain, ok := s.resolveDomain(w, r, req.Domain)
+	rawDomains := requestedDomainValues(req.Domains, req.Domain)
+	domains, ok := s.resolveDomains(w, r, rawDomains)
 	if !ok {
 		return
 	}
-	expires, err := parseCustomCertificate(req.CertPEM, req.KeyPEM, domain.Name)
+	// 先完整校验证书，再批量写入，避免因 PEM 错误导致部分站点被更新。
+	expires, err := parseCustomCertificate(req.CertPEM, req.KeyPEM, domains[0].Name)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.store.SaveCertificate(r.Context(), domain.ID, domain.Name, req.CertPEM, req.KeyPEM,
-		model.CertIssuerCustom, expires); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
+	names := make([]string, 0, len(domains))
+	for _, domain := range domains {
+		if err := s.store.SaveCertificate(r.Context(), domain.ID, domain.Name, req.CertPEM, req.KeyPEM,
+			model.CertIssuerCustom, expires); err != nil {
+			writeErr(w, http.StatusInternalServerError, "站点 "+domain.Name+" 保存证书失败: "+err.Error())
+			return
+		}
+		names = append(names, domain.Name)
 	}
 	if _, err := s.store.BumpConfigVersion(r.Context()); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status": "ok", "domain": domain.Name, "source": "custom", "expires_at": expires,
-	})
+	resp := map[string]any{
+		"status": "ok", "domains": names, "source": "custom", "expires_at": expires,
+	}
+	if len(names) == 1 {
+		resp["domain"] = names[0]
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // deleteCert 删除域名当前证书（含自定义证书），节点将在下次同步后不再提供该证书。

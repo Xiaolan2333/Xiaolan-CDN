@@ -40,11 +40,16 @@ func (s *Server) runPrefetchOnce(ctx context.Context) {
 		var errs []string
 		var mu sync.Mutex
 		sent := 0
+		attempted := 0
 		// 节点之间并发推送，避免单节点慢响应拖住整批任务。
 		var wg sync.WaitGroup
 		for _, node := range nodes {
 			target := pushAddr(node)
+			attempted++
 			if target == "" || node.Token == "" {
+				mu.Lock()
+				errs = append(errs, fmt.Sprintf("%s: 缺少管理面地址或令牌", node.Name))
+				mu.Unlock()
 				continue
 			}
 			wg.Add(1)
@@ -62,22 +67,16 @@ func (s *Server) runPrefetchOnce(ctx context.Context) {
 			}(node, target)
 		}
 		wg.Wait()
-		if sent > 0 && len(errs) == 0 {
+		if pushBatchComplete(attempted, sent, errs) {
 			_ = s.store.FinishPrefetch(ctx, task.ID, true, "")
 			s.log.Printf("预热任务 %d 已完成: %s", task.ID, task.Domain)
 			continue
 		}
-		// 部分节点成功也视为完成：避免单个离线节点导致任务反复失败。
-		if sent > 0 {
-			sort.Strings(errs)
-			msg := strings.Join(errs, "; ")
-			_ = s.store.FinishPrefetch(ctx, task.ID, true, msg)
-			s.log.Printf("预热任务 %d 部分完成（%d 个节点成功，失败: %s）: %s",
-				task.ID, sent, msg, task.Domain)
-			continue
-		}
+		// 只有全部目标节点成功才算完成；部分成功继续重试。
 		sort.Strings(errs)
-		msg := strings.Join(errs, "; ")
+		msg := fmt.Sprintf("成功 %d/%d 个节点: %s", sent, attempted, strings.Join(errs, "; "))
+		s.log.Printf("预热任务 %d 未完全成功（%d/%d 个节点）: %s；%s",
+			task.ID, sent, attempted, task.Domain, msg)
 		_ = s.store.AttemptPrefetch(ctx, task.ID, msg)
 		if task.Attempts+1 >= 3 {
 			_ = s.store.FinishPrefetch(ctx, task.ID, false, msg)
@@ -90,7 +89,7 @@ func (s *Server) pushPrefetch(ctx context.Context, adminAddr, token, domain stri
 	if err != nil {
 		return err
 	}
-	url := "http://" + strings.TrimPrefix(adminAddr, "http://") + "/_admin/prefetch"
+	url := normalizeNodeAddr(adminAddr) + "/_admin/prefetch"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return err

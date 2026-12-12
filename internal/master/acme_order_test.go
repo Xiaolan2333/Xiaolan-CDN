@@ -25,23 +25,26 @@ func mustReadSource(t *testing.T, name string) string {
 // Let's Encrypt 直接把订单标记为 invalid，ZeroSSL 则一直 pending。
 //
 // 由于 issueCertificate 依赖真实 ACME 服务，无法在单测里端到端跑通，
-// 这里退而检查源码里的调用顺序：SaveChallenge 之后必须紧跟 BumpConfigVersion。
+// 这里检查源码：保存挑战与递增版本必须由同一个事务方法完成。
 func TestIssueCertificateBumpsVersionForChallenge(t *testing.T) {
 	src := mustReadSource(t, "acme.go")
-
-	save := strings.Index(src, "s.store.SaveChallenge(")
+	save := strings.Index(src, "SaveChallengeAndBumpConfigVersion(")
 	if save < 0 {
-		t.Fatal("未找到 SaveChallenge 调用")
+		t.Fatal("未找到事务化 SaveChallengeAndBumpConfigVersion 调用")
 	}
-	bump := strings.Index(src[save:], "BumpConfigVersion(")
-	if bump < 0 {
-		t.Fatal("SaveChallenge 之后必须调用 BumpConfigVersion，否则新挑战不会下发到节点")
-	}
-	// 两者之间不应夹着 Accept：必须先把挑战推下去并确认可达，
-	// 再让 CA 发起校验。
-	between := src[save : save+bump]
-	if strings.Contains(between, "client.Accept(") {
+	accept := strings.Index(src[save:], "client.Accept(")
+	if accept < 0 {
 		t.Fatal("必须在 Accept 之前完成挑战下发与版本递增")
+	}
+	storeSrc := mustReadSource(t, "feature_store.go")
+	method := strings.Index(storeSrc, "func (s *Store) SaveChallengeAndBumpConfigVersion(")
+	if method < 0 {
+		t.Fatal("未找到 SaveChallengeAndBumpConfigVersion")
+	}
+	tail := storeSrc[method:]
+	if !strings.Contains(tail, "BeginTx(") || !strings.Contains(tail, "bumpConfigVersion(") ||
+		!strings.Contains(tail, "tx.Commit()") {
+		t.Fatal("挑战保存与配置版本递增必须在同一事务中提交")
 	}
 }
 

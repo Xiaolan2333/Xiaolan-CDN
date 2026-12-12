@@ -98,7 +98,7 @@ CREATE TABLE IF NOT EXISTS billing_plans (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   name VARCHAR(128) NOT NULL,
   description VARCHAR(255) NOT NULL DEFAULT '',
-  price DECIMAL(10,2) NOT NULL DEFAULT 0,
+  price_cents BIGINT NOT NULL DEFAULT 0 COMMENT '套餐价格（分）',
   duration_days INT NOT NULL DEFAULT 30,
   domain_limit INT NOT NULL DEFAULT 1,
   node_limit INT NOT NULL DEFAULT 0,
@@ -111,8 +111,8 @@ CREATE TABLE IF NOT EXISTS billing_plans (
 CREATE TABLE IF NOT EXISTS billing_balance_logs (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   user_id BIGINT UNSIGNED NOT NULL,
-  amount DECIMAL(10,2) NOT NULL DEFAULT 0,
-  balance_after DECIMAL(10,2) NOT NULL DEFAULT 0,
+  amount_cents BIGINT NOT NULL DEFAULT 0 COMMENT '变动金额（分）',
+  balance_after_cents BIGINT NOT NULL DEFAULT 0 COMMENT '变动后余额（分）',
   kind VARCHAR(16) NOT NULL DEFAULT 'adjust',
   remark VARCHAR(255) NOT NULL DEFAULT '',
   created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
@@ -132,7 +132,7 @@ CREATE TABLE IF NOT EXISTS billing_orders (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   user_id BIGINT UNSIGNED NOT NULL,
   plan_id BIGINT UNSIGNED NOT NULL,
-  amount DECIMAL(10,2) NOT NULL DEFAULT 0,
+  amount_cents BIGINT NOT NULL DEFAULT 0 COMMENT '订单金额（分）',
   status VARCHAR(16) NOT NULL DEFAULT 'pending',
   out_trade_no VARCHAR(64) NOT NULL,
   trade_no VARCHAR(128) NOT NULL DEFAULT '',
@@ -150,7 +150,7 @@ CREATE TABLE IF NOT EXISTS sys_users (
   username VARCHAR(64) NOT NULL COMMENT '登录账号',
   password_hash VARCHAR(255) NOT NULL COMMENT 'PBKDF2-HMAC-SHA256',
   role VARCHAR(16) NOT NULL DEFAULT 'user' COMMENT 'admin / user',
-  balance DECIMAL(10,2) NOT NULL DEFAULT 0 COMMENT '账号余额',
+  balance_cents BIGINT NOT NULL DEFAULT 0 COMMENT '账号余额（分）',
   created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   PRIMARY KEY (id),
   UNIQUE KEY uk_users_username (username)
@@ -165,7 +165,8 @@ CREATE TABLE IF NOT EXISTS sys_sessions (
   KEY idx_sessions_user (user_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='登录会话';
 
--- 用户级 ACME 配置（管理员可设置全局默认）。
+-- 用户级 ACME 配置：按「用户 + CA 服务商」分别保存。
+-- ZeroSSL / Google 的 EAB 与账户密钥互不覆盖，切换服务商后各自仍可继续使用。
 CREATE TABLE IF NOT EXISTS billing_user_acme (
   user_id BIGINT UNSIGNED NOT NULL,
   provider VARCHAR(32) NOT NULL DEFAULT 'letsencrypt',
@@ -175,8 +176,15 @@ CREATE TABLE IF NOT EXISTS billing_user_acme (
   account_key TEXT,
   renew_days INT NOT NULL DEFAULT 60 COMMENT '续签阈值（天）：剩余有效期小于该值时续签',
   key_type VARCHAR(16) NOT NULL DEFAULT 'ECC256' COMMENT '证书私钥算法：ECC256/ECC384/RSA2048/RSA4096',
+  PRIMARY KEY (user_id, provider)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='用户 CA 凭据（按服务商隔离）';
+
+-- 当前用于签发/续签的 CA 服务商；每个用户一条，切换时只更新这里。
+CREATE TABLE IF NOT EXISTS billing_user_acme_active (
+  user_id BIGINT UNSIGNED NOT NULL,
+  provider VARCHAR(32) NOT NULL DEFAULT 'letsencrypt',
   PRIMARY KEY (user_id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='用户 CA 凭据';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='用户当前启用的 CA 服务商';
 
 CREATE TABLE IF NOT EXISTS cdn_certificates (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -234,6 +242,19 @@ CREATE TABLE IF NOT EXISTS cdn_origin_routes (
   KEY idx_origin_routes_domain (domain_id, priority)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='分路径回源';
 
+CREATE TABLE IF NOT EXISTS cdn_redirect_rules (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  domain_id BIGINT UNSIGNED NOT NULL,
+  match_type VARCHAR(16) NOT NULL DEFAULT 'domain' COMMENT 'domain / url',
+  match_value VARCHAR(512) NOT NULL COMMENT '匹配域名或 URL 路径',
+  target_url VARCHAR(2048) NOT NULL COMMENT '重定向目标地址',
+  status_code INT NOT NULL DEFAULT 302 COMMENT '301 / 302',
+  keep_query TINYINT(1) NOT NULL DEFAULT 1 COMMENT '是否保留原请求参数',
+  enabled TINYINT(1) NOT NULL DEFAULT 1,
+  PRIMARY KEY (id),
+  KEY idx_redirect_rules_domain (domain_id, id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='站点级重定向规则';
+
 -- ===================== CDN 缓存、安全与证书配置 =====================
 CREATE TABLE IF NOT EXISTS cdn_settings (
   domain_id BIGINT UNSIGNED NOT NULL,
@@ -242,10 +263,11 @@ CREATE TABLE IF NOT EXISTS cdn_settings (
   cache_key_query VARCHAR(16) NOT NULL DEFAULT 'all',
   cache_key_case VARCHAR(16) NOT NULL DEFAULT 'sensitive',
   cache_prefetch_sec INT NOT NULL DEFAULT 0,
+  passthrough TINYINT(1) NOT NULL DEFAULT 0 COMMENT '透传模式：跳过防护、规则和缓存，只做流式回源',
   stale_enabled TINYINT(1) NOT NULL DEFAULT 1 COMMENT '过时缓存兜底',
   stale_window_sec INT NOT NULL DEFAULT 86400 COMMENT '陈旧内容可返回的最长秒数',
   five_second_shield TINYINT(1) NOT NULL DEFAULT 0 COMMENT '5 秒盾',
-  five_second_ttl_sec INT NOT NULL DEFAULT 1800 COMMENT '5 秒盾验证有效期',
+  five_second_ttl_sec INT NOT NULL DEFAULT 600 COMMENT '5 秒盾验证有效期',
   shield_page TEXT COMMENT '5 秒盾页面 HTML，支持 {url} 占位符',
   guard_redirect TINYINT(1) NOT NULL DEFAULT 0 COMMENT '302 跳转防护',
   guard_max_hops INT NOT NULL DEFAULT 5 COMMENT '已处理跳转次数上限',
@@ -262,7 +284,6 @@ CREATE TABLE IF NOT EXISTS cdn_settings (
   custom_error_page TEXT,
   response_headers TEXT,
   request_headers TEXT,
-  geo_header TINYINT(1) NOT NULL DEFAULT 0,
   access_log TINYINT(1) NOT NULL DEFAULT 1 COMMENT '访问日志默认开启',
   paused TINYINT(1) NOT NULL DEFAULT 0,
   traffic_limit_bytes BIGINT NOT NULL DEFAULT 0 COMMENT '流量上限（字节），0 表示不限',

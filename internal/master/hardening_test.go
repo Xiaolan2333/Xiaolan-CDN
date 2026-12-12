@@ -100,6 +100,9 @@ func TestRegisterAuthRejectsMissingCredentials(t *testing.T) {
 		if rec.Code != http.StatusUnauthorized || called {
 			t.Fatalf("%s：应被拒绝，实际 %d called=%v", tc.name, rec.Code, called)
 		}
+		if !strings.Contains(rec.Body.String(), "节点凭据无效") {
+			t.Fatalf("%s：错误信息不应泄露节点是否存在: %s", tc.name, rec.Body.String())
+		}
 	}
 }
 
@@ -206,7 +209,7 @@ func TestLogRetentionOptions(t *testing.T) {
 // 显式提交 0/false 才生效。直接验证纯函数 applyPlanPatch。
 func TestPlanPatchSemantics(t *testing.T) {
 	base := model.Plan{
-		ID: 1, Name: "pro", Description: "desc", Price: 20, DurationDays: 30,
+		ID: 1, Name: "pro", Description: "desc", Price: model.Money(2000), DurationDays: 30,
 		DomainLimit: 10, NodeLimit: 5, RuleLimit: 50, TrafficLimitBytes: 1 << 30, Active: true,
 	}
 	name := "pro2"
@@ -215,23 +218,23 @@ func TestPlanPatchSemantics(t *testing.T) {
 	if p.Name != "pro2" {
 		t.Fatalf("名称应更新，实际 %q", p.Name)
 	}
-	if p.Price != 20 || p.NodeLimit != 5 || p.RuleLimit != 50 || !p.Active || p.TrafficLimitBytes != 1<<30 {
+	if p.Price != model.Money(2000) || p.NodeLimit != 5 || p.RuleLimit != 50 || !p.Active || p.TrafficLimitBytes != 1<<30 {
 		t.Fatalf("未提交字段被意外修改: %+v", p)
 	}
 
-	zero := 0.0
+	zero := model.Money(0)
 	off := false
 	p = base
 	applyPlanPatch(&p, planPatchInput{Price: &zero, Active: &off})
-	if p.Price != 0 || p.Active {
+	if p.Price != model.Money(0) || p.Active {
 		t.Fatalf("显式提交的 0/false 应生效: %+v", p)
 	}
 
 	// 负数价格被忽略。
-	neg := -1.0
+	neg := model.Money(-100)
 	p = base
 	applyPlanPatch(&p, planPatchInput{Price: &neg})
-	if p.Price != 20 {
+	if p.Price != model.Money(2000) {
 		t.Fatalf("负数价格应被忽略，实际 %v", p.Price)
 	}
 }

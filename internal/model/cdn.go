@@ -40,6 +40,7 @@ type DomainSettings struct {
 	CacheKeyQuery     string            `json:"cache_key_query"` // all / ignore
 	CacheKeyCase      string            `json:"cache_key_case"`  // sensitive / insensitive
 	CachePrefetchSec  int               `json:"cache_prefetch_sec"`
+	Passthrough       bool              `json:"passthrough"`         // 透传模式：所有请求直接流式回源
 	StaleEnabled      bool              `json:"stale_enabled"`       // 过时缓存兜底
 	StaleWindowSec    int               `json:"stale_window_sec"`    // 陈旧内容可返回的最长秒数
 	FiveSecondShield  bool              `json:"five_second_shield"`  // 5 秒盾
@@ -60,7 +61,6 @@ type DomainSettings struct {
 	CustomErrorPage   string            `json:"custom_error_page"`
 	ResponseHeaders   map[string]string `json:"response_headers"`
 	RequestHeaders    map[string]string `json:"request_headers"`
-	GeoHeader         bool              `json:"geo_header"`
 	AccessLog         bool              `json:"access_log"`
 	Paused            bool              `json:"paused"`
 	TrafficLimitBytes int64             `json:"traffic_limit_bytes"`
@@ -76,10 +76,10 @@ type DomainSettings struct {
 // DefaultDomainSettings 返回一组合理的默认值。
 func DefaultDomainSettings() DomainSettings {
 	return DomainSettings{
-		StatusTTL: 60, CacheKeyQuery: "all", CacheKeyCase: "sensitive",
+		StatusTTL: 0, CacheKeyQuery: "all", CacheKeyCase: "sensitive",
 		HTTP2: true, HTTP2Origin: true,
 		StaleEnabled: true, StaleWindowSec: 86400,
-		FiveSecondTTLSec: 1800, GuardMaxHops: 5,
+		FiveSecondTTLSec: 600, GuardMaxHops: 5,
 		ForceHTTPSStatus: 301, HSTSMaxAgeDays: 365, HSTSMaxAge: 31536000,
 		TLSVersions: "1.2,1.3", OriginParams: "all",
 		AccessLog:       true,

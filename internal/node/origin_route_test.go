@@ -607,3 +607,207 @@ func TestOriginRouteOriginWithoutScheme(t *testing.T) {
 		t.Fatalf("无协议的分路径回源地址应被补全协议后正常回源: code=%d body=%q", code, body)
 	}
 }
+
+func TestOriginRouteMatchSuffixBoundary(t *testing.T) {
+	cases := []struct {
+		pattern, requestPath, wantSuffix string
+		wantOK                           bool
+	}{
+		{"/api", "/api", "", true},
+		{"/api", "/api/", "/", true},
+		{"/api", "/api/a.png", "/a.png", true},
+		{"/api/", "/api/a.png", "/a.png", true},
+		{"/api", "/apix", "", false},
+		{"regex:^/api(?:/|$)", "/api/a.png", "a.png", true},
+		{"regex:^/api(?:/|$)", "/apix", "", false},
+	}
+	for _, tc := range cases {
+		suffix, ok := originRouteMatch(tc.pattern, tc.requestPath)
+		if ok != tc.wantOK || suffix != tc.wantSuffix {
+			t.Errorf("originRouteMatch(%q, %q)=(%q,%v), want (%q,%v)",
+				tc.pattern, tc.requestPath, suffix, ok, tc.wantSuffix, tc.wantOK)
+		}
+	}
+	if got := joinOriginPath("/api", "/13323.png"); got != "/api/13323.png" {
+		t.Fatalf("joinOriginPath 双斜杠规范化错误: %q", got)
+	}
+	if got := joinOriginPath("/api/", "13323.png"); got != "/api/13323.png" {
+		t.Fatalf("joinOriginPath 前缀映射错误: %q", got)
+	}
+	if got := originEndpoint("https://api.example.com/base/?x=1"); got != "https://api.example.com" {
+		t.Fatalf("originEndpoint 应只保留 scheme://host[:port]，实际 %q", got)
+	}
+}
+
+func TestOriginRoutePrefixRewriteExample(t *testing.T) {
+	type observed struct {
+		method, path, query, host string
+	}
+	seen := make(chan observed, 1)
+	route := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- observed{method: r.Method, path: r.URL.Path, query: r.URL.RawQuery, host: r.Host}
+		_, _ = w.Write([]byte("route-content"))
+	}))
+	defer route.Close()
+	main := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("main-content"))
+	}))
+	defer main.Close()
+
+	tmp := t.TempDir()
+	logger := log.New(io.Discard, "", 0)
+	cache, err := NewCache(tmp+string(os.PathSeparator)+"cache", 1<<20, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configs := NewConfigClient("test-node", "test-token-01", logger)
+	st := model.DefaultDomainSettings()
+	configs.store(&model.Snapshot{
+		Version: 1,
+		Domains: []model.DomainConfig{{
+			ID: 1, Name: "static.test", Origin: main.URL, DefaultTTL: 60,
+			OriginRoutes: []model.OriginRoute{{
+				ID: 1, DomainID: 1, PathPattern: "/api", Origin: route.URL,
+				HostRewrite: "www.zako.ltd", PathRewrite: "/api", Priority: 100, Enabled: true,
+			}},
+			Settings: st,
+		}},
+	})
+	h := NewHandler(config.Node{
+		DataDir: tmp, MaxObjectMB: 1, OriginTimeoutSec: 5, StaleWhileRevalidateSec: 3600,
+	}, "test-node", cache, configs, &Stats{}, logger)
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet,
+		"http://static.test/api/13323.png?x=1", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "route-content" {
+		t.Fatalf("命中分路径规则失败: code=%d body=%q", rec.Code, rec.Body.String())
+	}
+	select {
+	case got := <-seen:
+		if got.method != http.MethodGet || got.path != "/api/13323.png" ||
+			got.query != "x=1" || got.host != "www.zako.ltd" {
+			t.Fatalf("回源请求不符合前缀映射语义: %+v", got)
+		}
+	default:
+		t.Fatal("分路径源站未收到请求")
+	}
+}
+
+func TestOriginRouteWithoutHostRewriteUsesVisitorHost(t *testing.T) {
+	domain := &model.DomainConfig{
+		Name: "static.test", Origin: "http://origin.example",
+		OriginRoutes: []model.OriginRoute{{
+			ID: 1, DomainID: 1, PathPattern: "/api", PathRewrite: "/api", Enabled: true,
+		}},
+	}
+	st := model.DefaultDomainSettings()
+	st.HostRewrite = "global.example.com"
+	r := httptest.NewRequest(http.MethodGet, "http://static.test/api/a.png?x=1", nil)
+	origin, hostRewrite, uri := resolveOriginTarget(domain, r, serveParams{st: st})
+	if origin != "http://origin.example" || hostRewrite != "" || uri != "/api/a.png?x=1" {
+		t.Fatalf("未配置规则 Host 时应使用访问者 Host: origin=%q hostRewrite=%q uri=%q",
+			origin, hostRewrite, uri)
+	}
+}
+
+func TestResolveOriginTargetUsesFirstMatchingRoute(t *testing.T) {
+	domain := &model.DomainConfig{
+		Name: "static.test", Origin: "http://default.example",
+		OriginRoutes: []model.OriginRoute{
+			{ID: 2, PathPattern: "/api", Origin: "http://high.example", PathRewrite: "/high", Priority: 100, Enabled: true},
+			{ID: 1, PathPattern: "/", Origin: "http://low.example", PathRewrite: "/low", Priority: 1, Enabled: true},
+		},
+	}
+	r := httptest.NewRequest(http.MethodGet, "http://static.test/api/a.png?x=1", nil)
+	origin, _, uri := resolveOriginTarget(domain, r, serveParams{st: model.DefaultDomainSettings()})
+	if origin != "http://high.example" || uri != "/high/a.png?x=1" {
+		t.Fatalf("应按快照顺序命中第一条规则: origin=%q uri=%q", origin, uri)
+	}
+}
+
+func TestWebSocketUsesOriginRouteAndHostRewrite(t *testing.T) {
+	type observed struct {
+		uri, host string
+	}
+	seen := make(chan observed, 1)
+	routeOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- observed{uri: r.URL.RequestURI(), host: r.Host}
+		if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			http.Error(w, "expected websocket", http.StatusBadRequest)
+			return
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "no hijack", http.StatusInternalServerError)
+			return
+		}
+		conn, rw, _ := hj.Hijack()
+		defer conn.Close()
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+		_ = rw.Flush()
+		_, _ = conn.Write([]byte("ws-route-payload"))
+	}))
+	defer routeOrigin.Close()
+	mainHit := make(chan struct{}, 1)
+	mainOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case mainHit <- struct{}{}:
+		default:
+		}
+		http.Error(w, "main origin should not be used", http.StatusBadGateway)
+	}))
+	defer mainOrigin.Close()
+
+	tmp := t.TempDir()
+	logger := log.New(io.Discard, "", 0)
+	cache, err := NewCache(tmp+string(os.PathSeparator)+"cache", 1<<20, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configs := NewConfigClient("test-node", "test-token-01", logger)
+	configs.store(&model.Snapshot{Version: 1, Domains: []model.DomainConfig{{
+		ID: 1, Name: "ws.test", Origin: mainOrigin.URL, DefaultTTL: 60,
+		OriginRoutes: []model.OriginRoute{{
+			ID: 1, DomainID: 1, PathPattern: "/socket", Origin: routeOrigin.URL,
+			HostRewrite: "ws.internal", PathRewrite: "/backend", Enabled: true,
+		}},
+		Settings: model.DefaultDomainSettings(),
+	}}})
+	h := NewHandler(config.Node{
+		DataDir: tmp, MaxObjectMB: 1, OriginTimeoutSec: 5, StaleWhileRevalidateSec: 3600,
+	}, "test-node", cache, configs, &Stats{}, logger)
+	node := httptest.NewServer(h)
+	defer node.Close()
+
+	u, _ := url.Parse(node.URL)
+	conn, err := net.DialTimeout("tcp", u.Host, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = conn.Write([]byte("GET /socket/chat?room=1 HTTP/1.1\r\nHost: ws.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"))
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		t.Fatalf("读取 WS 响应失败: %v", err)
+	}
+	payload, _ := io.ReadAll(br)
+	if resp.StatusCode != http.StatusSwitchingProtocols || !strings.Contains(string(payload), "ws-route-payload") {
+		t.Fatalf("WS 分路径回源失败: status=%d payload=%q", resp.StatusCode, payload)
+	}
+	select {
+	case got := <-seen:
+		if got.uri != "/backend/chat?room=1" || got.host != "ws.internal" {
+			t.Fatalf("WS 回源请求不符合分路径规则: %+v", got)
+		}
+	default:
+		t.Fatal("分路径 WS 源站未收到请求")
+	}
+	select {
+	case <-mainHit:
+		t.Fatal("WS 请求不应回主源站")
+	default:
+	}
+}

@@ -3,6 +3,7 @@ package master
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -592,5 +593,47 @@ func TestHuaweiMissingCredentials(t *testing.T) {
 	err := c.do(context.Background(), http.MethodGet, "/v2/zones", nil, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "AK / SK") {
 		t.Fatalf("应提示配置 AK/SK，实际: %v", err)
+	}
+}
+
+type trackedReadCloser struct {
+	r        *strings.Reader
+	finished bool
+}
+
+func (t *trackedReadCloser) Read(p []byte) (int, error) {
+	n, err := t.r.Read(p)
+	if err == io.EOF {
+		t.finished = true
+	}
+	return n, err
+}
+func (t *trackedReadCloser) Close() error { return nil }
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestSendOnceDrainsOversizedResponseBody(t *testing.T) {
+	body := &trackedReadCloser{r: strings.NewReader(strings.Repeat("x", 5<<20))}
+	client := &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       body,
+			Request:    req,
+		}, nil
+	})}
+	c := &huaweiDNSClient{baseURL: "http://example.test", client: client}
+	status, raw, _, err := c.sendOnce(context.Background(), http.MethodGet,
+		"http://example.test/v2/zones", "example.test", nil)
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("sendOnce failed: status=%d err=%v", status, err)
+	}
+	if len(raw) != 4<<20 {
+		t.Fatalf("expected first 4MiB, got %d", len(raw))
+	}
+	if !body.finished {
+		t.Fatal("response body was not fully drained")
 	}
 }

@@ -8,12 +8,17 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Xiaolan2333/Xiaolan-CDN/internal/model"
 )
+
+// parseMoneyCents 把支付回调金额解析为整数分。
+func parseMoneyCents(raw string) (int64, error) {
+	v, err := model.ParseMoneyYuan(raw)
+	return int64(v), err
+}
 
 // checkQuota 检查用户在套餐配额内是否可继续创建资源。
 func (s *Server) checkQuota(w http.ResponseWriter, r *http.Request, kind string) bool {
@@ -96,15 +101,15 @@ func (s *Server) adminCreatePlan(w http.ResponseWriter, r *http.Request) {
 // planPatchInput 用指针区分“未提交”与“提交了 0/false”，
 // 避免部分更新把字段清零或把套餐下架。
 type planPatchInput struct {
-	Name              *string  `json:"name"`
-	Description       *string  `json:"description"`
-	Price             *float64 `json:"price"`
-	DurationDays      *int     `json:"duration_days"`
-	DomainLimit       *int     `json:"domain_limit"`
-	NodeLimit         *int     `json:"node_limit"`
-	RuleLimit         *int     `json:"rule_limit"`
-	TrafficLimitBytes *int64   `json:"traffic_limit_bytes"`
-	Active            *bool    `json:"is_active"`
+	Name              *string      `json:"name"`
+	Description       *string      `json:"description"`
+	Price             *model.Money `json:"price"`
+	DurationDays      *int         `json:"duration_days"`
+	DomainLimit       *int         `json:"domain_limit"`
+	NodeLimit         *int         `json:"node_limit"`
+	RuleLimit         *int         `json:"rule_limit"`
+	TrafficLimitBytes *int64       `json:"traffic_limit_bytes"`
+	Active            *bool        `json:"is_active"`
 }
 
 // applyPlanPatch 把补丁应用到套餐，仅覆盖显式提交的字段。
@@ -241,7 +246,7 @@ func (s *Server) payCreate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if balance < amount {
-			writeErr(w, http.StatusBadRequest, fmt.Sprintf("余额不足（余额 %.2f，需要 %.2f）", balance, amount))
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("余额不足（余额 %s，需要 %s）", balance.YuanString(), amount.YuanString()))
 			return
 		}
 		// 扣款、建单、激活套餐在一个事务内完成，避免扣款成功但订单未支付。
@@ -272,8 +277,8 @@ func (s *Server) payRecharge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Amount  float64 `json:"amount"`
-		PayType string  `json:"pay_type"`
+		Amount  model.Money `json:"amount"`
+		PayType string      `json:"pay_type"`
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -299,7 +304,7 @@ func (s *Server) payRecharge(w http.ResponseWriter, r *http.Request) {
 
 // buildEpayURL 创建订单并生成易支付跳转地址。
 func (s *Server) buildEpayURL(ctx context.Context, r *http.Request, userID, planID int64,
-	amount float64, name, tradeNo, payType, kind, mode string) (string, error) {
+	amount model.Money, name, tradeNo, payType, kind, mode string) (string, error) {
 	gateway, _ := s.store.GetMeta(ctx, "epay_url")
 	pid, _ := s.store.GetMeta(ctx, "epay_pid")
 	key, _ := s.store.GetMeta(ctx, "epay_key")
@@ -310,7 +315,7 @@ func (s *Server) buildEpayURL(ctx context.Context, r *http.Request, userID, plan
 		return "", err
 	}
 	params := map[string]string{
-		"pid": pid, "money": fmt.Sprintf("%.2f", amount), "name": name,
+		"pid": pid, "money": amount.YuanString(), "name": name,
 		"out_trade_no": tradeNo,
 		"notify_url":   s.payURL(r, "/api/v1/pay/notify"),
 		"return_url":   s.payURL(r, "/api/v1/pay/return"),
@@ -382,8 +387,8 @@ func (s *Server) adminSetUserBalance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Balance float64 `json:"balance"`
-		Remark  string  `json:"remark"`
+		Balance model.Money `json:"balance"`
+		Remark  string      `json:"remark"`
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -463,9 +468,10 @@ func (s *Server) payCallback(r *http.Request) (model.Order, error) {
 		return model.Order{}, fmt.Errorf("订单不存在")
 	}
 	// 校验回调金额与订单金额一致，防止篡改 money 参数少付多得。
+	// 金额统一换算为整数分后比较，避免 float64 精度误差。
 	if raw := params["money"]; raw != "" {
-		paid, err := strconv.ParseFloat(raw, 64)
-		if err != nil || paid+0.001 < order.Amount {
+		paidCents, err := parseMoneyCents(raw)
+		if err != nil || paidCents != int64(order.Amount) {
 			return model.Order{}, fmt.Errorf("回调金额与订单不一致")
 		}
 	}

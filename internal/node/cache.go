@@ -43,6 +43,8 @@ type Cache struct {
 	maxObject    atomic.Int64 // 当前生效的单文件上限（字节），0 表示不限制
 	log          *log.Logger
 	mu           sync.RWMutex // 目录级操作：清理/淘汰持写锁
+	purgeMu      sync.RWMutex // Put 与 Purge/Cleanup 的互斥：Put 持读锁，清理持写锁
+	stateMu      sync.Mutex   // 保护 idx + entries + bytes 的一致性，三者必须同时更新
 	locks        [64]sync.Mutex
 	inflight     sync.Map // 正在写入的 "domainID/key"，清理时跳过
 	idx          sync.Map // "domainID/key" -> Meta，避免命中时读盘解析 meta.json
@@ -108,6 +110,63 @@ func (c *Cache) MaxTotalBytes() int64 { return c.maxBytes.Load() }
 
 func objectKey(domainID, key string) string { return domainID + "/" + key }
 
+// indexLoad / indexStore / indexRemove / indexInstall 把 sync.Map 索引与
+// entries/bytes 统计作为一个整体更新，避免其它 goroutine 看到半更新状态。
+func (c *Cache) indexLoad(key string) (Meta, bool) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	v, ok := c.idx.Load(key)
+	if !ok {
+		return Meta{}, false
+	}
+	return v.(Meta), true
+}
+
+func (c *Cache) indexStore(key string, meta Meta) {
+	c.stateMu.Lock()
+	c.idx.Store(key, meta)
+	c.stateMu.Unlock()
+}
+
+func (c *Cache) indexInstall(key string, meta Meta, hadOld bool, oldSize int64) {
+	c.stateMu.Lock()
+	if hadOld {
+		c.entries.Add(-1)
+		c.bytes.Add(-oldSize)
+	}
+	c.entries.Add(1)
+	c.bytes.Add(meta.Size)
+	c.idx.Store(key, meta)
+	c.stateMu.Unlock()
+}
+
+func (c *Cache) indexRemove(key string) (Meta, bool) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	v, ok := c.idx.Load(key)
+	if !ok {
+		return Meta{}, false
+	}
+	meta := v.(Meta)
+	c.idx.Delete(key)
+	c.entries.Add(-1)
+	c.bytes.Add(-meta.Size)
+	return meta, true
+}
+
+func (c *Cache) adjustStats(entriesDelta, bytesDelta int64) {
+	c.stateMu.Lock()
+	c.entries.Add(entriesDelta)
+	c.bytes.Add(bytesDelta)
+	c.stateMu.Unlock()
+}
+
+func (c *Cache) statsSnapshot() (int64, int64) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return c.entries.Load(), c.bytes.Load()
+}
+
 // lockKey 返回按对象 key 分片的互斥锁，避免全局锁串行化所有写盘。
 func (c *Cache) lockKey(domainID, key string) func() {
 	h := uint32(2166136261)
@@ -172,8 +231,8 @@ func (c *Cache) Get(domainID, key string) (*Entry, bool) {
 
 // metaOf 返回对象元数据，优先内存索引，缺失时读盘并回填。
 func (c *Cache) metaOf(domainID, key, dir string) (Meta, bool) {
-	if v, ok := c.idx.Load(objectKey(domainID, key)); ok {
-		return v.(Meta), true
+	if meta, ok := c.indexLoad(objectKey(domainID, key)); ok {
+		return meta, true
 	}
 	raw, err := os.ReadFile(filepath.Join(dir, "meta.json"))
 	if err != nil {
@@ -183,22 +242,17 @@ func (c *Cache) metaOf(domainID, key, dir string) (Meta, bool) {
 	if err := json.Unmarshal(raw, &meta); err != nil {
 		return Meta{}, false
 	}
-	c.idx.Store(objectKey(domainID, key), meta)
+	c.indexStore(objectKey(domainID, key), meta)
 	return meta, true
 }
 
 // forgetObject 从索引与计数中移除单个对象。
 func (c *Cache) forgetObject(domainID, key string, meta *Meta) {
-	if v, ok := c.idx.Load(objectKey(domainID, key)); ok {
-		m := v.(Meta)
-		c.entries.Add(-1)
-		c.bytes.Add(-m.Size)
-		c.idx.Delete(objectKey(domainID, key))
+	if _, ok := c.indexRemove(objectKey(domainID, key)); ok {
 		return
 	}
 	if meta != nil {
-		c.entries.Add(-1)
-		c.bytes.Add(-meta.Size)
+		c.adjustStats(-1, -meta.Size)
 	}
 }
 
@@ -206,6 +260,10 @@ func (c *Cache) forgetObject(domainID, key string, meta *Meta) {
 // 同 key 写入串行、不同 key 可并行；总容量不足时按修改时间从旧到新淘汰，
 // 直到能容纳新对象为止。
 func (c *Cache) Put(domainID, key string, meta Meta, body io.Reader, maxObjectBytes int64) error {
+	// PurgeDomain/PurgePath/Cleanup 持 purgeMu 写锁。Put 持读锁期间，
+	// 清理会等待本次写入完整进入索引后再扫描，避免刷新漏掉刚写完的对象。
+	c.purgeMu.RLock()
+	defer c.purgeMu.RUnlock()
 	dir := c.objectDir(domainID, key)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -296,26 +354,16 @@ func (c *Cache) Put(domainID, key string, meta Meta, body io.Reader, maxObjectBy
 	if err := replaceFile(tmpMetaName, filepath.Join(dir, "meta.json")); err != nil {
 		return err
 	}
-	// 只有全部写入成功后才调整统计，避免失败时计数与实际文件不一致。
-	if hadOld {
-		c.entries.Add(-1)
-		c.bytes.Add(-oldSize)
-	}
-	c.entries.Add(1)
-	c.bytes.Add(size)
-	c.idx.Store(objectKey(domainID, key), meta)
+	// 索引和统计必须在同一锁区间内更新，避免出现半更新状态。
+	c.indexInstall(okey, meta, hadOld, oldSize)
 
 	// 实际占用仍可能超限（并发写入叠加），补一次淘汰。
-	if max := c.maxBytes.Load(); max > 0 && c.bytes.Load() > max {
-		c.makeRoom(0, objectKey(domainID, key))
+	if max := c.maxBytes.Load(); max > 0 {
+		if _, used := c.statsSnapshot(); used > max {
+			c.makeRoom(0, okey)
+		}
 	}
 	return nil
-}
-
-// replaceFile 使用 os.Rename 原子替换；Go 在 Windows 上使用
-// MoveFileEx(MOVEFILE_REPLACE_EXISTING)，可以覆盖已存在文件。
-func replaceFile(src, dst string) error {
-	return os.Rename(src, dst)
 }
 
 // putMeta 仅重写对象元数据（用于续期或测试中模拟过期）。
@@ -345,7 +393,7 @@ func (c *Cache) putMeta(domainID, key string, meta Meta) error {
 	if err := replaceFile(name, filepath.Join(dir, "meta.json")); err != nil {
 		return err
 	}
-	c.idx.Store(objectKey(domainID, key), meta)
+	c.indexStore(objectKey(domainID, key), meta)
 	return nil
 }
 
@@ -358,8 +406,8 @@ func (c *Cache) Touch(domainID, key string, expiresAt time.Time) error {
 	dir := c.objectDir(domainID, key)
 
 	var meta Meta
-	if v, ok := c.idx.Load(objectKey(domainID, key)); ok {
-		meta = v.(Meta)
+	if indexed, ok := c.indexLoad(objectKey(domainID, key)); ok {
+		meta = indexed
 	} else {
 		raw, err := os.ReadFile(filepath.Join(dir, "meta.json"))
 		if err != nil {
@@ -391,7 +439,7 @@ func (c *Cache) Touch(domainID, key string, expiresAt time.Time) error {
 	if err := replaceFile(tmpName, filepath.Join(dir, "meta.json")); err != nil {
 		return err
 	}
-	c.idx.Store(objectKey(domainID, key), meta)
+	c.indexStore(objectKey(domainID, key), meta)
 	return nil
 }
 
@@ -403,14 +451,17 @@ func (c *Cache) Delete(domainID, key string) {
 }
 
 // PurgeDomain 清空整个域名的缓存。
-// 只删除索引中已完成的条目：正在写入的对象由写入方收尾，
-// 避免 RemoveAll 撞上 rename 导致写入失败或 Windows 删除失败。
+// purgeMu 保证清理与 Put 不会交错：清理开始时，之前开始的 Put 都已结束并进入索引。
 func (c *Cache) PurgeDomain(domainID string) error {
+	c.purgeMu.Lock()
+	defer c.purgeMu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	removed := 0
 	remaining := 0
 	prefix := domainID + "/"
+	dirs := make([]string, 0)
+	c.stateMu.Lock()
 	c.idx.Range(func(k, v any) bool {
 		ks, ok := k.(string)
 		if !ok || !strings.HasPrefix(ks, prefix) {
@@ -421,18 +472,17 @@ func (c *Cache) PurgeDomain(domainID string) error {
 			return true
 		}
 		meta := v.(Meta)
-		// 注意：删除的是对象目录本身（<root>/<domain>/<hash2>/<hash>），
-		// 不能用 filepath.Dir(objectDir)，那会删掉整个 hash 分片目录，
-		// 连带把同分片下其它对象与正在写入的临时文件一起删掉。
-		_ = os.RemoveAll(c.objectDir(domainID, strings.TrimPrefix(ks, prefix)))
+		dirs = append(dirs, c.objectDir(domainID, strings.TrimPrefix(ks, prefix)))
 		c.idx.Delete(ks)
 		c.entries.Add(-1)
 		c.bytes.Add(-meta.Size)
 		removed++
 		return true
 	})
-	// 目录里可能还有写入方收尾后留下的空壳；只有确认该域名没有在写的对象时才整体删除。
-	// 除了索引中的条目，还要看 inflight：新对象在写入完成前尚未进入索引。
+	c.stateMu.Unlock()
+	for _, dir := range dirs {
+		_ = os.RemoveAll(dir)
+	}
 	if removed > 0 && remaining == 0 && !c.anyWriting(prefix) {
 		_ = os.RemoveAll(c.domainDir(domainID))
 	}
@@ -447,12 +497,12 @@ func (c *Cache) PurgePath(domainID, path string) error {
 	if path == "" {
 		return c.PurgeDomain(domainID)
 	}
+	c.purgeMu.Lock()
+	defer c.purgeMu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	root := c.domainDir(domainID)
-	// 规范化：去掉查询串与尾部斜杠。/ 只能精确匹配根路径，不能当作“所有路径”前缀，
-	// 否则刷新首页会把整个域名缓存清空。
-	// 用户常直接粘贴带参数的完整 URL，不剥离查询串会导致永远匹配不到对象。
+	// 去掉查询串与尾部斜杠；根路径 "/" 只能精确匹配，不能当作全站前缀。
 	if i := strings.IndexByte(path, '?'); i >= 0 {
 		path = path[:i]
 	}
@@ -462,16 +512,16 @@ func (c *Cache) PurgePath(domainID, path string) error {
 	}
 	prefix := path + "/"
 	if path == "/" {
-		prefix = "\x00" // 不可能匹配任何路径，保证只命中根路径本身
+		prefix = "\x00"
 	}
 	removed := 0
-	// 优先用内存索引定位，避免每次刷新都全盘遍历 meta.json。
+	dirs := make([]string, 0)
+	c.stateMu.Lock()
 	c.idx.Range(func(k, v any) bool {
 		ok := k.(string)
 		if !strings.HasPrefix(ok, domainID+"/") {
 			return true
 		}
-		// 正在写入的对象由写入方负责，这里跳过避免删掉半成品目录。
 		if c.writing(ok) {
 			return true
 		}
@@ -481,9 +531,7 @@ func (c *Cache) PurgePath(domainID, path string) error {
 			reqPath = reqPath[:i]
 		}
 		if reqPath == path || strings.HasPrefix(reqPath, prefix) {
-			// 删除对象目录本身，而不是它所在的 hash 分片目录：
-			// 后者会把同分片下的其它对象一起删掉。
-			_ = os.RemoveAll(c.objectDir(domainID, ok[len(domainID)+1:]))
+			dirs = append(dirs, c.objectDir(domainID, ok[len(domainID)+1:]))
 			c.idx.Delete(ok)
 			c.entries.Add(-1)
 			c.bytes.Add(-meta.Size)
@@ -491,8 +539,11 @@ func (c *Cache) PurgePath(domainID, path string) error {
 		}
 		return true
 	})
+	c.stateMu.Unlock()
+	for _, dir := range dirs {
+		_ = os.RemoveAll(dir)
+	}
 	if removed == 0 {
-		// 索引为空（例如刚启动且尚未访问）时回退到磁盘扫描。
 		err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 			if err != nil || d.IsDir() || d.Name() != "meta.json" {
 				return nil
@@ -510,8 +561,6 @@ func (c *Cache) PurgePath(domainID, path string) error {
 				reqPath = reqPath[:i]
 			}
 			if reqPath == path || strings.HasPrefix(reqPath, prefix) {
-				// p 是对象的 meta.json 路径，其父目录就是对象目录本身
-				// （<root>/<domain>/<hash2>/<hash>），可以安全整体删除。
 				if rmErr := os.RemoveAll(filepath.Dir(p)); rmErr == nil {
 					removed++
 				}
@@ -531,6 +580,8 @@ func (c *Cache) PurgePath(domainID, path string) error {
 // forgetDomain 从内存索引中移除某个域名的全部条目，并同步扣减计数。
 func (c *Cache) forgetDomain(domainID string) {
 	prefix := domainID + "/"
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
 	c.idx.Range(func(k, v any) bool {
 		if ks, ok := k.(string); ok && strings.HasPrefix(ks, prefix) {
 			meta := v.(Meta)
@@ -546,13 +597,13 @@ func (c *Cache) removeDir(dir string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if domainID, key := splitObjectDir(c.root, dir); domainID != "" {
-		if _, ok := c.idx.Load(objectKey(domainID, key)); ok {
-			c.forgetObject(domainID, key, nil)
-		} else if raw, err := os.ReadFile(filepath.Join(dir, "meta.json")); err == nil {
-			var meta Meta
-			if json.Unmarshal(raw, &meta) == nil {
-				c.entries.Add(-1)
-				c.bytes.Add(-meta.Size)
+		if _, ok := c.indexRemove(objectKey(domainID, key)); !ok {
+			// 索引缺失（例如冷启动）时按磁盘元数据兜底扣减。
+			if raw, err := os.ReadFile(filepath.Join(dir, "meta.json")); err == nil {
+				var meta Meta
+				if json.Unmarshal(raw, &meta) == nil {
+					c.adjustStats(-1, -meta.Size)
+				}
 			}
 		}
 	}
@@ -573,12 +624,15 @@ func splitObjectDir(root, dir string) (string, string) {
 }
 
 // Stats 返回当前缓存条目数与字节数。
+// 读取与索引更新共用 stateMu，避免返回 entries/bytes 的中间状态。
 func (c *Cache) Stats() (int64, int64) {
-	return c.entries.Load(), c.bytes.Load()
+	return c.statsSnapshot()
 }
 
 // recount 重新扫描磁盘，并顺带填充内存索引（进程重启后的首次读取走这里）。
 func (c *Cache) recount() {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
 	var entries, total int64
 	_ = filepath.WalkDir(c.root, func(p string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() || d.Name() != "meta.json" {
@@ -615,6 +669,8 @@ type evictItem struct {
 // 调用方必须已持有 c.mu 写锁。正在写入的对象会被跳过。
 func (c *Cache) evictable() []evictItem {
 	items := make([]evictItem, 0, 64)
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
 	c.idx.Range(func(k, v any) bool {
 		meta := v.(Meta)
 		ks := k.(string)
@@ -640,23 +696,20 @@ func (c *Cache) removeEvicted(it evictItem) {
 	if err := os.RemoveAll(it.dir); err != nil {
 		return
 	}
-	if v, ok := c.idx.Load(it.key); ok {
-		meta := v.(Meta)
-		c.idx.Delete(it.key)
-		c.entries.Add(-1)
-		c.bytes.Add(-meta.Size)
-	}
+	c.indexRemove(it.key)
 }
 
 // Cleanup 在缓存超过上限时按修改时间从旧到新淘汰对象。
 func (c *Cache) Cleanup() {
+	c.purgeMu.Lock()
+	defer c.purgeMu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	maxBytes := c.maxBytes.Load()
 	if maxBytes <= 0 {
 		return
 	}
-	total := c.bytes.Load()
+	_, total := c.statsSnapshot()
 	if total <= maxBytes {
 		return
 	}
@@ -665,15 +718,16 @@ func (c *Cache) Cleanup() {
 		if total <= maxBytes {
 			break
 		}
-		before := c.bytes.Load()
+		_, before := c.statsSnapshot()
 		c.removeEvicted(it)
-		if c.bytes.Load() < before {
+		if _, after := c.statsSnapshot(); after < before {
 			removed++
-			total = c.bytes.Load()
+			total = after
 		}
 	}
 	if removed > 0 {
-		c.log.Printf("缓存超限，淘汰 %d 个旧对象，当前约 %d 字节", removed, c.bytes.Load())
+		_, used := c.statsSnapshot()
+		c.log.Printf("缓存超限，淘汰 %d 个旧对象，当前约 %d 字节", removed, used)
 	}
 }
 
@@ -691,31 +745,34 @@ func (c *Cache) makeRoom(incoming int64, exclude string) bool {
 	if incoming > maxBytes {
 		return false
 	}
-	if c.bytes.Load()+incoming <= maxBytes {
+	if _, used := c.statsSnapshot(); used+incoming <= maxBytes {
 		return true
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.bytes.Load()+incoming <= maxBytes {
+	if _, used := c.statsSnapshot(); used+incoming <= maxBytes {
 		return true // 并发写入已经把空间腾出来
 	}
 	removed := 0
 	for _, it := range c.evictable() {
-		if c.bytes.Load()+incoming <= maxBytes {
+		_, used := c.statsSnapshot()
+		if used+incoming <= maxBytes {
 			break
 		}
 		if it.key == exclude {
 			continue
 		}
-		before := c.bytes.Load()
+		_, before := c.statsSnapshot()
 		c.removeEvicted(it)
-		if c.bytes.Load() < before {
+		if _, after := c.statsSnapshot(); after < before {
 			removed++
 		}
 	}
 	if removed > 0 {
+		_, used := c.statsSnapshot()
 		c.log.Printf("为写入 %d 字节腾出空间，淘汰 %d 个旧对象，当前约 %d 字节",
-			incoming, removed, c.bytes.Load())
+			incoming, removed, used)
 	}
-	return c.bytes.Load()+incoming <= maxBytes
+	_, used := c.statsSnapshot()
+	return used+incoming <= maxBytes
 }

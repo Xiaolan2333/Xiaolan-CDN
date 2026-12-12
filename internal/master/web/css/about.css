@@ -15,4 +15,11 @@
 #about-content .kv div:nth-child(odd) { color: var(--muted); }
 @media (max-width: 760px) {
   #about-content .about-hero { flex-direction: column; text-align: center; }
+  #about-content .about-hero img { width: 136px; height: 136px; }
+  #about-content .about-name { font-size: 24px; }
+  #about-content .about-desc { line-height: 1.65; }
+}
+@media (max-width: 480px) {
+  #about-content .kv { grid-template-columns: 1fr; gap: 4px; }
+  #about-content .kv div:nth-child(even) { margin-bottom: 8px; }
 }

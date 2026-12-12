@@ -75,7 +75,10 @@ func main() {
 	// 面板可独立监听端口（含 HTTPS）；未设置端口时与主控共用。
 	panelServer, err := server.StartPanel()
 	if err != nil {
-		logger.Fatalf("启动 Web 控制台失败: %v", err)
+		// 面板证书/监听配置错误不应拖垮主控数据面与后台任务。
+		// 保留主控运行，管理员可通过日志定位并修复面板配置后重启。
+		logger.Printf("启动 Web 控制台失败，主控继续运行但面板暂不可用: %v", err)
+		panelServer = nil
 	}
 
 	errCh := make(chan error, 1)

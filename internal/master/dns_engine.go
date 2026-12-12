@@ -197,6 +197,10 @@ func (s *Server) restoreDNS(ctx context.Context, c *model.DNSFailoverConfig) err
 
 // evaluateDNSFailover 完成一次检测、判定、切换/恢复，并持久化状态与日志。
 func (s *Server) evaluateDNSFailover(ctx context.Context, c *model.DNSFailoverConfig, force bool) error {
+	// 当前 ticker 是串行执行的；这里仍显式加锁，避免未来改成并发检测后
+	// 同一配置的 LossPct/State/SwitchApplied 被多次评估交叉修改。
+	s.dnsEvalMu.Lock()
+	defer s.dnsEvalMu.Unlock()
 	if !force && c.IntervalSec > 0 && time.Since(c.LastCheckAt) < time.Duration(c.IntervalSec)*time.Second {
 		return nil
 	}

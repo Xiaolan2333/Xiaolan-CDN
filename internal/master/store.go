@@ -107,7 +107,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		{"cdn_settings", "stale_enabled", "ADD COLUMN stale_enabled TINYINT(1) NOT NULL DEFAULT 1"},
 		{"cdn_settings", "stale_window_sec", "ADD COLUMN stale_window_sec INT NOT NULL DEFAULT 86400"},
 		{"cdn_settings", "five_second_shield", "ADD COLUMN five_second_shield TINYINT(1) NOT NULL DEFAULT 0"},
-		{"cdn_settings", "five_second_ttl_sec", "ADD COLUMN five_second_ttl_sec INT NOT NULL DEFAULT 1800"},
+		{"cdn_settings", "five_second_ttl_sec", "ADD COLUMN five_second_ttl_sec INT NOT NULL DEFAULT 600"},
 		{"cdn_settings", "shield_page", "ADD COLUMN shield_page TEXT"},
 		{"cdn_settings", "guard_redirect", "ADD COLUMN guard_redirect TINYINT(1) NOT NULL DEFAULT 0"},
 		{"cdn_settings", "guard_max_hops", "ADD COLUMN guard_max_hops INT NOT NULL DEFAULT 5"},
@@ -121,6 +121,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		{"cdn_settings", "cache_key_query", "ADD COLUMN cache_key_query VARCHAR(16) NOT NULL DEFAULT 'all'"},
 		{"cdn_settings", "cache_key_case", "ADD COLUMN cache_key_case VARCHAR(16) NOT NULL DEFAULT 'sensitive'"},
 		{"cdn_settings", "cache_prefetch_sec", "ADD COLUMN cache_prefetch_sec INT NOT NULL DEFAULT 0"},
+		{"cdn_settings", "passthrough", "ADD COLUMN passthrough TINYINT(1) NOT NULL DEFAULT 0"},
 		{"cdn_settings", "force_https", "ADD COLUMN force_https TINYINT(1) NOT NULL DEFAULT 0"},
 		{"cdn_settings", "hsts", "ADD COLUMN hsts TINYINT(1) NOT NULL DEFAULT 0"},
 		{"cdn_settings", "hsts_max_age", "ADD COLUMN hsts_max_age INT NOT NULL DEFAULT 31536000"},
@@ -132,7 +133,6 @@ func (s *Store) migrate(ctx context.Context) error {
 		{"cdn_settings", "custom_error_page", "ADD COLUMN custom_error_page TEXT"},
 		{"cdn_settings", "response_headers", "ADD COLUMN response_headers TEXT"},
 		{"cdn_settings", "request_headers", "ADD COLUMN request_headers TEXT"},
-		{"cdn_settings", "geo_header", "ADD COLUMN geo_header TINYINT(1) NOT NULL DEFAULT 0"},
 		{"cdn_settings", "access_log", "ADD COLUMN access_log TINYINT(1) NOT NULL DEFAULT 1"},
 		{"cdn_settings", "paused", "ADD COLUMN paused TINYINT(1) NOT NULL DEFAULT 0"},
 		{"cdn_settings", "traffic_limit_bytes", "ADD COLUMN traffic_limit_bytes BIGINT NOT NULL DEFAULT 0"},
@@ -164,6 +164,12 @@ func (s *Store) migrate(ctx context.Context) error {
 		{"cdn_certificates", "issued_at", "ADD COLUMN issued_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)"},
 		// DNS 容灾：切换时会把 TTL 压到 60 秒，恢复时需要还原原始 TTL。
 		{"dns_failover_configs", "original_ttl", "ADD COLUMN original_ttl INT NOT NULL DEFAULT 0"},
+		// 金额字段统一迁移为 BIGINT 分，旧 DECIMAL(元) 列保留用于只读回滚。
+		{"billing_plans", "price_cents", "ADD COLUMN price_cents BIGINT NOT NULL DEFAULT 0"},
+		{"billing_balance_logs", "amount_cents", "ADD COLUMN amount_cents BIGINT NOT NULL DEFAULT 0"},
+		{"billing_balance_logs", "balance_after_cents", "ADD COLUMN balance_after_cents BIGINT NOT NULL DEFAULT 0"},
+		{"billing_orders", "amount_cents", "ADD COLUMN amount_cents BIGINT NOT NULL DEFAULT 0"},
+		{"sys_users", "balance_cents", "ADD COLUMN balance_cents BIGINT NOT NULL DEFAULT 0"},
 	}
 	// 一次性取出当前库的所有列，避免对远端 MySQL 做几十次逐列往返
 	// （每次往返约 1 秒时，逐列检查会让启动耗时逼近超时）。
@@ -178,6 +184,22 @@ func (s *Store) migrate(ctx context.Context) error {
 		if _, err := s.db.ExecContext(ctx, "ALTER TABLE "+a.table+" "+a.ddl); err != nil {
 			return fmt.Errorf("迁移 %s.%s 失败: %w", a.table, a.column, err)
 		}
+	}
+	if err := s.migrateBillingMoneyCents(ctx, existing); err != nil {
+		return err
+	}
+	// CA 凭据由「每用户一条」升级为「每用户 + 每服务商一条」。
+	// 必须先换主键，否则 ZeroSSL / Google 的第二条配置无法保存。
+	if err := s.ensureACMECompositePrimaryKey(ctx); err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, "UPDATE billing_user_acme SET provider='letsencrypt' WHERE TRIM(provider)=''"); err != nil {
+		return fmt.Errorf("迁移空 CA 服务商失败: %w", err)
+	}
+	// 老库每个用户只有一条 CA 配置，默认把它设为当前启用的服务商。
+	if _, err := s.db.ExecContext(ctx, `INSERT IGNORE INTO billing_user_acme_active (user_id, provider)
+		SELECT user_id, provider FROM billing_user_acme`); err != nil {
+		return fmt.Errorf("迁移默认 CA 服务商失败: %w", err)
 	}
 	// 访问日志默认开启：把仍是旧默认(0)的站点一次性打开。
 	// 用 sys_meta 标记保证只跑一次——之后用户在站点设置里关闭不会被再次打开。
@@ -218,6 +240,88 @@ func (s *Store) migrate(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// migrateBillingMoneyCents 把历史 DECIMAL(元) 金额一次性换算为 BIGINT 分。
+// 旧列不会删除，方便回滚；迁移标记保证不会用旧的元值反复覆盖新的分值。
+func (s *Store) migrateBillingMoneyCents(ctx context.Context, existing map[string]bool) error {
+	var marker string
+	err := s.db.QueryRowContext(ctx, `SELECT meta_value FROM sys_meta WHERE meta_key='money_cents_migrated_v1'`).Scan(&marker)
+	if err == nil {
+		return nil
+	}
+	if err != sql.ErrNoRows {
+		return err
+	}
+	migrations := []struct{ table, oldCol, newCol string }{
+		{"billing_plans", "price", "price_cents"},
+		{"billing_balance_logs", "amount", "amount_cents"},
+		{"billing_balance_logs", "balance_after", "balance_after_cents"},
+		{"billing_orders", "amount", "amount_cents"},
+		{"sys_users", "balance", "balance_cents"},
+	}
+	for _, m := range migrations {
+		if !existing[m.table+"."+m.oldCol] {
+			continue
+		}
+		stmt := fmt.Sprintf("UPDATE %s SET %s=ROUND(%s*100) WHERE %s IS NOT NULL",
+			m.table, m.newCol, m.oldCol, m.oldCol)
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("迁移金额字段 %s.%s 失败: %w", m.table, m.oldCol, err)
+		}
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO sys_meta (meta_key, meta_value)
+		VALUES ('money_cents_migrated_v1','1') ON DUPLICATE KEY UPDATE meta_value=VALUES(meta_value)`); err != nil {
+		return fmt.Errorf("记录金额迁移标记失败: %w", err)
+	}
+	return nil
+}
+
+// ensureACMECompositePrimaryKey 把旧版 billing_user_acme 的
+// PRIMARY KEY(user_id) 升级为 PRIMARY KEY(user_id, provider)，使同一用户
+// 可以同时保存 Let's Encrypt / ZeroSSL / Google 三套独立凭据。
+func (s *Store) ensureACMECompositePrimaryKey(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT COLUMN_NAME
+		FROM information_schema.KEY_COLUMN_USAGE
+		WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='billing_user_acme'
+		  AND CONSTRAINT_NAME='PRIMARY'
+		ORDER BY ORDINAL_POSITION`)
+	if err != nil {
+		return fmt.Errorf("查询 CA 凭据主键失败: %w", err)
+	}
+	defer rows.Close()
+	cols := make([]string, 0, 2)
+	for rows.Next() {
+		var col string
+		if err := rows.Scan(&col); err != nil {
+			return err
+		}
+		cols = append(cols, strings.ToLower(col))
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	hasUser, hasProvider := false, false
+	for _, col := range cols {
+		hasUser = hasUser || col == "user_id"
+		hasProvider = hasProvider || col == "provider"
+	}
+	if hasUser && hasProvider {
+		return nil
+	}
+	if len(cols) == 1 && cols[0] == "user_id" {
+		if _, err := s.db.ExecContext(ctx, "ALTER TABLE billing_user_acme DROP PRIMARY KEY, ADD PRIMARY KEY (user_id, provider)"); err != nil {
+			return fmt.Errorf("升级 CA 凭据主键失败: %w", err)
+		}
+		return nil
+	}
+	if len(cols) == 0 {
+		if _, err := s.db.ExecContext(ctx, "ALTER TABLE billing_user_acme ADD PRIMARY KEY (user_id, provider)"); err != nil {
+			return fmt.Errorf("创建 CA 凭据主键失败: %w", err)
+		}
+		return nil
+	}
+	return fmt.Errorf("billing_user_acme 主键结构异常: %v", cols)
 }
 
 // existingColumns 一次查询返回当前库全部 "表.列" 的集合。

@@ -57,7 +57,7 @@ func (s *Store) EnsureDefaultPlan(ctx context.Context) error {
 		return nil
 	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO billing_plans
-		(name, description, price, duration_days, domain_limit, node_limit, rule_limit, traffic_limit_bytes, is_active)
+		(name, description, price_cents, duration_days, domain_limit, node_limit, rule_limit, traffic_limit_bytes, is_active)
 		VALUES ('免费版', '免费套餐', 0, 36500, 3, 0, 10, 1073741824, 1)`)
 	return err
 }
@@ -65,7 +65,7 @@ func (s *Store) EnsureDefaultPlan(ctx context.Context) error {
 // AssignDefaultPlan 为用户分配免费套餐。
 func (s *Store) AssignDefaultPlan(ctx context.Context, userID int64) error {
 	var freeID int64
-	if err := s.db.QueryRowContext(ctx, "SELECT id FROM billing_plans ORDER BY price ASC, id ASC LIMIT 1").Scan(&freeID); err != nil {
+	if err := s.db.QueryRowContext(ctx, "SELECT id FROM billing_plans ORDER BY price_cents ASC, id ASC LIMIT 1").Scan(&freeID); err != nil {
 		return err
 	}
 	_, err := s.db.ExecContext(ctx, `INSERT INTO billing_user_plans (user_id, plan_id, expires_at)
@@ -76,12 +76,14 @@ func (s *Store) AssignDefaultPlan(ctx context.Context, userID int64) error {
 
 func scanPlan(s scanner) (model.Plan, error) {
 	var p model.Plan
-	err := s.Scan(&p.ID, &p.Name, &p.Description, &p.Price, &p.DurationDays,
+	var priceCents int64
+	err := s.Scan(&p.ID, &p.Name, &p.Description, &priceCents, &p.DurationDays,
 		&p.DomainLimit, &p.NodeLimit, &p.RuleLimit, &p.TrafficLimitBytes, &p.Active)
+	p.Price = model.Money(priceCents)
 	return p, err
 }
 
-const planColumns = `id, name, description, price, duration_days, domain_limit, node_limit, rule_limit, traffic_limit_bytes, is_active`
+const planColumns = `id, name, description, price_cents, duration_days, domain_limit, node_limit, rule_limit, traffic_limit_bytes, is_active`
 
 // ListPlans 返回套餐列表。
 func (s *Store) ListPlans(ctx context.Context, activeOnly bool) ([]model.Plan, error) {
@@ -89,7 +91,7 @@ func (s *Store) ListPlans(ctx context.Context, activeOnly bool) ([]model.Plan, e
 	if activeOnly {
 		query += " WHERE is_active=1"
 	}
-	query += " ORDER BY price ASC, id ASC"
+	query += " ORDER BY price_cents ASC, id ASC"
 	rows, err := s.db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
@@ -114,8 +116,8 @@ func (s *Store) GetPlan(ctx context.Context, id int64) (model.Plan, error) {
 // CreatePlan 新建套餐。
 func (s *Store) CreatePlan(ctx context.Context, p *model.Plan) error {
 	res, err := s.db.ExecContext(ctx, `INSERT INTO billing_plans
-		(name, description, price, duration_days, domain_limit, node_limit, rule_limit, traffic_limit_bytes, is_active)
-		VALUES (?,?,?,?,?,?,?,?,?)`, p.Name, p.Description, p.Price, p.DurationDays,
+		(name, description, price_cents, duration_days, domain_limit, node_limit, rule_limit, traffic_limit_bytes, is_active)
+		VALUES (?,?,?,?,?,?,?,?,?)`, p.Name, p.Description, int64(p.Price), p.DurationDays,
 		p.DomainLimit, p.NodeLimit, p.RuleLimit, p.TrafficLimitBytes, p.Active)
 	if err != nil {
 		return err
@@ -126,9 +128,9 @@ func (s *Store) CreatePlan(ctx context.Context, p *model.Plan) error {
 
 // UpdatePlan 更新套餐。
 func (s *Store) UpdatePlan(ctx context.Context, p *model.Plan) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE billing_plans SET name=?, description=?, price=?, duration_days=?,
+	_, err := s.db.ExecContext(ctx, `UPDATE billing_plans SET name=?, description=?, price_cents=?, duration_days=?,
 		domain_limit=?, node_limit=?, rule_limit=?, traffic_limit_bytes=?, is_active=? WHERE id=?`,
-		p.Name, p.Description, p.Price, p.DurationDays, p.DomainLimit, p.NodeLimit,
+		p.Name, p.Description, int64(p.Price), p.DurationDays, p.DomainLimit, p.NodeLimit,
 		p.RuleLimit, p.TrafficLimitBytes, p.Active, p.ID)
 	return err
 }
@@ -142,13 +144,15 @@ func (s *Store) DeletePlan(ctx context.Context, id int64) error {
 // GetUserPlan 返回用户当前有效套餐及用量。
 func (s *Store) GetUserPlan(ctx context.Context, userID int64) (model.UserPlan, error) {
 	var out model.UserPlan
-	err := s.db.QueryRowContext(ctx, `SELECT p.id, p.name, p.description, p.price, p.duration_days,
+	var priceCents int64
+	err := s.db.QueryRowContext(ctx, `SELECT p.id, p.name, p.description, p.price_cents, p.duration_days,
 		p.domain_limit, p.node_limit, p.rule_limit, p.traffic_limit_bytes, p.is_active, up.expires_at
 		FROM billing_user_plans up JOIN billing_plans p ON p.id=up.plan_id
 		WHERE up.user_id=? AND up.expires_at > NOW(3)`, userID).Scan(
-		&out.Plan.ID, &out.Plan.Name, &out.Plan.Description, &out.Plan.Price, &out.Plan.DurationDays,
+		&out.Plan.ID, &out.Plan.Name, &out.Plan.Description, &priceCents, &out.Plan.DurationDays,
 		&out.Plan.DomainLimit, &out.Plan.NodeLimit, &out.Plan.RuleLimit,
 		&out.Plan.TrafficLimitBytes, &out.Plan.Active, &out.ExpiresAt)
+	out.Plan.Price = model.Money(priceCents)
 	if err != nil {
 		return out, err
 	}
@@ -180,15 +184,15 @@ func (s *Store) ActivatePlan(ctx context.Context, userID, planID int64) error {
 }
 
 // CreateOrder 创建订单；kind 为 plan（购买套餐）或 recharge（充值余额）。
-func (s *Store) CreateOrder(ctx context.Context, userID, planID int64, amount float64, tradeNo, payType, kind, mode string) (int64, error) {
+func (s *Store) CreateOrder(ctx context.Context, userID, planID int64, amount model.Money, tradeNo, payType, kind, mode string) (int64, error) {
 	if kind == "" {
 		kind = "plan"
 	}
 	if mode == "" {
 		mode = "new"
 	}
-	res, err := s.db.ExecContext(ctx, `INSERT INTO billing_orders (user_id, plan_id, amount, out_trade_no, pay_type, kind, mode)
-		VALUES (?,?,?,?,?,?,?)`, userID, planID, amount, tradeNo, payType, kind, mode)
+	res, err := s.db.ExecContext(ctx, `INSERT INTO billing_orders (user_id, plan_id, amount_cents, out_trade_no, pay_type, kind, mode)
+		VALUES (?,?,?,?,?,?,?)`, userID, planID, int64(amount), tradeNo, payType, kind, mode)
 	if err != nil {
 		return 0, err
 	}
@@ -198,15 +202,17 @@ func (s *Store) CreateOrder(ctx context.Context, userID, planID int64, amount fl
 func scanOrder(s scanner) (model.Order, error) {
 	var o model.Order
 	var paid sql.NullTime
-	err := s.Scan(&o.ID, &o.UserID, &o.PlanID, &o.PlanName, &o.Amount, &o.Status,
+	var amountCents int64
+	err := s.Scan(&o.ID, &o.UserID, &o.PlanID, &o.PlanName, &amountCents, &o.Status,
 		&o.OutTradeNo, &o.TradeNo, &o.PayType, &o.Kind, &o.Mode, &o.CreatedAt, &paid)
+	o.Amount = model.Money(amountCents)
 	if paid.Valid {
 		o.PaidAt = paid.Time
 	}
 	return o, err
 }
 
-const orderColumns = `o.id, o.user_id, o.plan_id, COALESCE(p.name, '余额充值'), o.amount, o.status, o.out_trade_no, o.trade_no, o.pay_type, o.kind, o.mode, o.created_at, o.paid_at`
+const orderColumns = `o.id, o.user_id, o.plan_id, COALESCE(p.name, '余额充值'), o.amount_cents, o.status, o.out_trade_no, o.trade_no, o.pay_type, o.kind, o.mode, o.created_at, o.paid_at`
 
 // GetOrderByTradeNo 按商户订单号查询订单。
 func (s *Store) GetOrderByTradeNo(ctx context.Context, tradeNo string) (model.Order, error) {
@@ -223,10 +229,11 @@ func (s *Store) MarkOrderPaid(ctx context.Context, tradeNo, thirdPartyNo string)
 	defer tx.Rollback()
 	var userID, planID int64
 	var status, kind, mode string
-	var amount float64
-	if err := tx.QueryRowContext(ctx, "SELECT user_id, plan_id, status, kind, mode, amount FROM billing_orders WHERE out_trade_no=? FOR UPDATE", tradeNo).Scan(&userID, &planID, &status, &kind, &mode, &amount); err != nil {
+	var amountCents int64
+	if err := tx.QueryRowContext(ctx, "SELECT user_id, plan_id, status, kind, mode, amount_cents FROM billing_orders WHERE out_trade_no=? FOR UPDATE", tradeNo).Scan(&userID, &planID, &status, &kind, &mode, &amountCents); err != nil {
 		return err
 	}
+	amount := model.Money(amountCents)
 	if status == "paid" {
 		return nil
 	}
@@ -261,15 +268,15 @@ func (s *Store) MarkOrderPaid(ctx context.Context, tradeNo, thirdPartyNo string)
 
 // PayOrderWithBalance 用余额支付套餐订单：创建订单、扣款、激活套餐在同一事务内完成，
 // 避免出现「扣了钱但订单未支付」的中间状态。
-func (s *Store) PayOrderWithBalance(ctx context.Context, userID, planID int64, amount float64, tradeNo, mode string) error {
+func (s *Store) PayOrderWithBalance(ctx context.Context, userID, planID int64, amount model.Money, tradeNo, mode string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 
-	if _, err := tx.ExecContext(ctx, `INSERT INTO billing_orders (user_id, plan_id, amount, out_trade_no, pay_type, kind, mode)
-		VALUES (?,?,?,?,?,?,?)`, userID, planID, amount, tradeNo, "balance", "plan", mode); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO billing_orders (user_id, plan_id, amount_cents, out_trade_no, pay_type, kind, mode)
+		VALUES (?,?,?,?,?,?,?)`, userID, planID, int64(amount), tradeNo, "balance", "plan", mode); err != nil {
 		return err
 	}
 	if err := addBalanceTx(ctx, tx, userID, -amount, "pay", mode+" 套餐订单 "+tradeNo); err != nil {
@@ -299,25 +306,25 @@ func (s *Store) PayOrderWithBalance(ctx context.Context, userID, planID int64, a
 }
 
 // addBalanceTx 在事务内调整余额并记录流水。
-func addBalanceTx(ctx context.Context, tx *sql.Tx, userID int64, amount float64, kind, remark string) error {
-	var balance float64
-	if err := tx.QueryRowContext(ctx, "SELECT balance FROM sys_users WHERE id=? FOR UPDATE", userID).Scan(&balance); err != nil {
+func addBalanceTx(ctx context.Context, tx *sql.Tx, userID int64, amount model.Money, kind, remark string) error {
+	var balanceCents int64
+	if err := tx.QueryRowContext(ctx, "SELECT balance_cents FROM sys_users WHERE id=? FOR UPDATE", userID).Scan(&balanceCents); err != nil {
 		return err
 	}
-	balance += amount
+	balance := model.Money(balanceCents) + amount
 	if balance < 0 {
 		return fmt.Errorf("余额不足")
 	}
-	if _, err := tx.ExecContext(ctx, "UPDATE sys_users SET balance=? WHERE id=?", balance, userID); err != nil {
+	if _, err := tx.ExecContext(ctx, "UPDATE sys_users SET balance_cents=? WHERE id=?", int64(balance), userID); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO billing_balance_logs (user_id, amount, balance_after, kind, remark)
-		VALUES (?,?,?,?,?)`, userID, amount, balance, kind, remark)
+	_, err := tx.ExecContext(ctx, `INSERT INTO billing_balance_logs (user_id, amount_cents, balance_after_cents, kind, remark)
+		VALUES (?,?,?,?,?)`, userID, int64(amount), int64(balance), kind, remark)
 	return err
 }
 
 // AddBalance 调整余额并记录流水。
-func (s *Store) AddBalance(ctx context.Context, userID int64, amount float64, kind, remark string) error {
+func (s *Store) AddBalance(ctx context.Context, userID int64, amount model.Money, kind, remark string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -330,21 +337,21 @@ func (s *Store) AddBalance(ctx context.Context, userID int64, amount float64, ki
 }
 
 // SetBalance 管理员设置用户余额（绝对值）。
-func (s *Store) SetBalance(ctx context.Context, userID int64, balance float64, remark string) error {
+func (s *Store) SetBalance(ctx context.Context, userID int64, balance model.Money, remark string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	var current float64
-	if err := tx.QueryRowContext(ctx, "SELECT balance FROM sys_users WHERE id=? FOR UPDATE", userID).Scan(&current); err != nil {
+	var currentCents int64
+	if err := tx.QueryRowContext(ctx, "SELECT balance_cents FROM sys_users WHERE id=? FOR UPDATE", userID).Scan(&currentCents); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, "UPDATE sys_users SET balance=? WHERE id=?", balance, userID); err != nil {
+	if _, err := tx.ExecContext(ctx, "UPDATE sys_users SET balance_cents=? WHERE id=?", int64(balance), userID); err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO billing_balance_logs (user_id, amount, balance_after, kind, remark)
-		VALUES (?,?,?,?,?)`, userID, balance-current, balance, "admin", remark)
+	_, err = tx.ExecContext(ctx, `INSERT INTO billing_balance_logs (user_id, amount_cents, balance_after_cents, kind, remark)
+		VALUES (?,?,?,?,?)`, userID, int64(balance-model.Money(currentCents)), int64(balance), "admin", remark)
 	if err != nil {
 		return err
 	}
@@ -352,10 +359,10 @@ func (s *Store) SetBalance(ctx context.Context, userID int64, balance float64, r
 }
 
 // GetBalance 查询用户余额。
-func (s *Store) GetBalance(ctx context.Context, userID int64) (float64, error) {
-	var balance float64
-	err := s.db.QueryRowContext(ctx, "SELECT balance FROM sys_users WHERE id=?", userID).Scan(&balance)
-	return balance, err
+func (s *Store) GetBalance(ctx context.Context, userID int64) (model.Money, error) {
+	var balanceCents int64
+	err := s.db.QueryRowContext(ctx, "SELECT balance_cents FROM sys_users WHERE id=?", userID).Scan(&balanceCents)
+	return model.Money(balanceCents), err
 }
 
 // BalanceLogs 返回余额流水。
@@ -363,7 +370,7 @@ func (s *Store) BalanceLogs(ctx context.Context, userID int64, limit int) ([]mod
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id, amount, balance_after, kind, remark, created_at
+	rows, err := s.db.QueryContext(ctx, `SELECT id, amount_cents, balance_after_cents, kind, remark, created_at
 		FROM billing_balance_logs WHERE user_id=? ORDER BY id DESC LIMIT ?`, userID, limit)
 	if err != nil {
 		return nil, err
@@ -372,9 +379,12 @@ func (s *Store) BalanceLogs(ctx context.Context, userID int64, limit int) ([]mod
 	var out []model.BalanceLog
 	for rows.Next() {
 		var l model.BalanceLog
-		if err := rows.Scan(&l.ID, &l.Amount, &l.BalanceAfter, &l.Kind, &l.Remark, &l.CreatedAt); err != nil {
+		var amountCents, balanceAfterCents int64
+		if err := rows.Scan(&l.ID, &amountCents, &balanceAfterCents, &l.Kind, &l.Remark, &l.CreatedAt); err != nil {
 			return nil, err
 		}
+		l.Amount = model.Money(amountCents)
+		l.BalanceAfter = model.Money(balanceAfterCents)
 		out = append(out, l)
 	}
 	return out, rows.Err()

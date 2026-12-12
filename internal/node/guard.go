@@ -136,13 +136,24 @@ func (s *shield) pass(w http.ResponseWriter, r *http.Request, host string, ttl t
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   int(ttl.Seconds()),
-		Secure:   r.TLS != nil,
+		Secure:   true,
 	})
 }
 
+// setOriginClientIP 把回源请求的 X-Forwarded-For 设置为真实访问者 IP。
+// 不使用客户端原始 XFF，避免伪造；来源经过可信代理时由 clientIP 解析。
 // clientIP 返回真实客户端 IP。
 // 只有在请求来自可信代理（本机/内网或配置的前缀）时才使用 X-Forwarded-For，
 // 并取最右侧的非可信地址；否则直接使用连接地址，防止伪造 XFF 绕过限流与盾。
+func setOriginClientIP(dst, src *http.Request) {
+	if dst == nil || src == nil {
+		return
+	}
+	if ip := clientIP(src); ip != "" {
+		dst.Header.Set("X-Forwarded-For", ip)
+	}
+}
+
 func clientIP(r *http.Request) string {
 	remote := r.RemoteAddr
 	if host, _, err := net.SplitHostPort(remote); err == nil {

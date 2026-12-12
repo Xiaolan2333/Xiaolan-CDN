@@ -5,7 +5,7 @@
   const detailTabs = [
     ['basic', '基础信息'], ['cache', '缓存策略'], ['https', 'HTTPS/压缩'], ['origin', '回源配置'],
     ['security', '安全与日志'], ['rules', '规则引擎'], ['waf', '安全防护'],
-    ['origin-routes', '分路径回源'], ['traffic', '流量统计'],
+    ['origin-routes', '分路径回源'], ['redirects', '重定向'], ['traffic', '流量统计'],
   ];
 
   // ---- 可视化 HTTP 头编辑器 ----
@@ -164,18 +164,20 @@
         '<div class="field"><label>查询字符串</label>' + C.optSel('c-query', [['all', '保留所有参数'], ['ignore', '忽略所有参数']], st.cache_key_query) + '</div>' +
         '<div class="field"><label>大小写</label>' + C.optSel('c-case', [['sensitive', '区分大小写'], ['insensitive', '忽略大小写']], st.cache_key_case) + '</div>' +
         '<div class="field"><label>缓存预刷新 (秒)</label><input id="c-prefetch" type="number" value="' + C.esc(st.cache_prefetch_sec) + '"></div>' +
+        '<div class="field"><label>透传模式</label>' + C.boolSel('c-passthrough', st.passthrough) +
+        '<div class="hint">开启后跳过缓存、5 秒盾、安全防护和规则匹配；站点暂停、流量上限、强制 HTTPS 与站点重定向仍生效。</div></div>' +
         '<div class="field"><label>过时缓存兜底</label>' + C.boolSel('c-stale', st.stale_enabled) + '</div>' +
         '<div class="field"><label>陈旧内容可返回时长 (秒)</label><input id="c-stale-window" type="number" value="' + C.esc(st.stale_window_sec || 86400) + '"></div>' +
         '<button class="btn primary" type="submit">保存</button></form>' +
         '<div class="sub" style="margin-top:6px">开启兜底后，源站故障或缓存更新失败时继续返回旧内容（响应头 X-Cdn-Cache: STALE），' +
         '时长内无可用内容则返回错误。</div></div>' +
-        '<div class="panel"><div class="panel-title">缓存规则（按优先级匹配第一条）</div><form id="d-rule" class="form-row">' +
-        '<div class="field"><label>匹配类型</label>' + C.optSel('cr-type', matchTypes, 'prefix') + '</div>' +
+        '<div class="panel"><div class="panel-title">缓存规则</div><form id="d-rule" class="form-row">' +
+        '<div class="field"><label>匹配类型</label>' + C.optSel('cr-type', matchTypes, 'suffix') + '</div>' +
         '<div class="field"><label>匹配内容</label><input id="cr-pattern" placeholder="/static" required></div>' +
-        '<div class="field"><label>TTL (秒，0=不缓存)</label><input id="cr-ttl" type="number" value="3600"></div>' +
+        '<div class="field"><label>TTL (秒，0=不缓存)</label><input id="cr-ttl" type="number" value="604800"></div>' +
         '<div class="field"><label>优先级</label><input id="cr-priority" type="number" value="0"></div>' +
         '<button class="btn" type="submit">添加规则</button></form>' +
-        '<div class="sub" id="cr-hint" style="margin-top:6px">' + C.esc(typeHint.prefix) + '</div>' +
+        '<div class="sub" id="cr-hint" style="margin-top:6px">' + C.esc(typeHint.suffix) + '</div>' +
         (rules.length ? '<table style="margin-top:14px"><thead><tr><th>类型</th><th>匹配内容</th><th>TTL</th><th>优先级</th><th>操作</th></tr></thead><tbody>' +
           rules.map(r => '<tr><td>' + C.esc(typeLabel(r.type)) + '</td><td class="mono">' + C.esc(r.pattern || '-') + '</td><td>' + r.ttl + '</td><td>' + r.priority +
             '</td><td><button class="btn sm danger" data-del-cache-rule="' + r.id + '">删除</button></td></tr>').join('') + '</tbody></table>' :
@@ -200,6 +202,7 @@
             cache_key_query: document.getElementById('c-query').value,
             cache_key_case: document.getElementById('c-case').value,
             cache_prefetch_sec: parseInt(document.getElementById('c-prefetch').value, 10) || 0,
+            passthrough: document.getElementById('c-passthrough').value === '1',
             stale_enabled: document.getElementById('c-stale').value === '1',
             stale_window_sec: parseInt(document.getElementById('c-stale-window').value, 10) || 86400 });
           C.toast('缓存策略已保存'); await C.renderDomainModal();
@@ -228,7 +231,7 @@
       const hstsDays = st.hsts_max_age_days || Math.round((st.hsts_max_age || 31536000) / 86400);
       box.innerHTML = '<div class="panel"><form id="d-https" class="form-row">' +
         '<div class="field"><label>强制 HTTPS</label>' + C.boolSel('h-force', st.force_https) + '</div>' +
-        '<div class="field"><label>强制跳转状态码</label>' + C.optSel('h-force-status', [['301', '301 永久重定向'], ['302', '302 临时重定向']], String(st.force_https_status || 301)) + '</div>' +
+        '<div class="field" id="h-force-status-field"><label>强制跳转状态码</label>' + C.optSel('h-force-status', [['301', '301 永久重定向'], ['302', '302 临时重定向']], String(st.force_https_status || 301)) + '</div>' +
         '<div class="field"><label>HSTS</label>' + C.boolSel('h-hsts', st.hsts) + '</div>' +
         '<div class="field" id="h-age-field"><label>HSTS 有效期（天）</label><input id="h-age" type="number" min="1" value="' + C.esc(hstsDays) + '"></div>' +
         '<div class="field"><label>TLS 版本（勾选即启用）</label><div id="h-tls" class="tls-checks">' +
@@ -243,6 +246,12 @@
         '<button class="btn primary" type="submit">保存</button></form>' +
         '<div class="sub" style="margin-top:8px">OCSP 装订开启后，主控会向证书中的 OCSP 地址拉取响应并随配置下发；' +
         '关闭 HSTS 时不会返回 Strict-Transport-Security 响应头。</div></div>';
+      // 强制 HTTPS 关闭时隐藏跳转状态码，避免显示无效配置。
+      const forceSel = document.getElementById('h-force');
+      const forceStatusField = document.getElementById('h-force-status-field');
+      const syncForceHttps = () => { forceStatusField.style.display = forceSel.value === '1' ? '' : 'none'; };
+      forceSel.onchange = syncForceHttps;
+      syncForceHttps();
       // HSTS 关闭时隐藏有效期输入，避免误解。
       const hstsSel = document.getElementById('h-hsts');
       const ageField = document.getElementById('h-age-field');
@@ -279,7 +288,6 @@
         '<div class="field"><label>回源参数</label>' + C.optSel('o-params', [['all', '保留所有参数'], ['ignore', '忽略所有参数']], st.origin_params) + '</div>' +
         '<div class="field"><label>跟随重定向</label>' + C.boolSel('o-follow', st.follow_redirect) + '</div>' +
         '<div class="field"><label>HTTPS 回源忽略证书</label>' + C.boolSel('o-insecure', st.origin_insecure) + '</div>' +
-        '<div class="field"><label>地理位置头</label>' + C.boolSel('o-geo', st.geo_header) + '</div>' +
         '<div class="field"><label>使用 L2 节点回源</label>' + C.boolSel('o-l2-enabled', st.l2_enabled) + '</div>' +
         '<div class="field" id="o-l2-field"><label>L2 节点</label>' + C.optSel('o-l2-node', l2Opts, st.l2_node_id || '') +
         '<div class="hint">L2 节点离线或回源失败时自动回退源站；L2 节点仍可正常参与其他站点调度。</div></div>' +
@@ -296,7 +304,6 @@
           await C.patchSettings({ host_rewrite: document.getElementById('o-host').value.trim(),
             origin_params: document.getElementById('o-params').value,
             follow_redirect: document.getElementById('o-follow').value === '1',
-            geo_header: document.getElementById('o-geo').value === '1',
             origin_insecure: document.getElementById('o-insecure').value === '1',
             l2_enabled: l2Enabled,
             l2_node_id: l2Enabled ? document.getElementById('o-l2-node').value : '' });
@@ -326,7 +333,7 @@
         '<div class="field"><label>流量上限 (MB，0=不限)</label><input id="s-limit" type="number" min="0" value="' + C.fmtNum(Math.round((st.traffic_limit_bytes || 0) / 1048576)) + '"></div>' +
         '<div class="field"><label>访问日志</label>' + C.boolSel('s-log', st.access_log) + '</div>' +
         '<div class="field"><label>5 秒盾</label>' + C.boolSel('s-shield', st.five_second_shield) + '</div>' +
-        '<div class="field"><label>盾验证有效期 (秒)</label><input id="s-shield-ttl" type="number" min="60" value="' + C.esc(st.five_second_ttl_sec || 1800) + '"></div>' +
+        '<div class="field"><label>盾验证有效期 (秒)</label><input id="s-shield-ttl" type="number" min="60" value="' + C.esc(st.five_second_ttl_sec || 600) + '"></div>' +
         '<div class="field"><label>302 跳转防护</label>' + C.boolSel('s-guard', st.guard_redirect) + '</div>' +
         '<div class="field"><label>跳转次数上限</label><input id="s-guard-hops" type="number" min="1" value="' + C.esc(st.guard_max_hops || 5) + '"></div>' +
         '<div class="field" style="grid-column:1/-1"><label>5 秒盾页面 HTML（可选，支持 {url} 与 {wait}）</label>' +
@@ -343,7 +350,7 @@
             traffic_limit_bytes: (parseInt(document.getElementById('s-limit').value, 10) || 0) * 1048576,
             access_log: document.getElementById('s-log').value === '1',
             five_second_shield: document.getElementById('s-shield').value === '1',
-            five_second_ttl_sec: parseInt(document.getElementById('s-shield-ttl').value, 10) || 1800,
+            five_second_ttl_sec: parseInt(document.getElementById('s-shield-ttl').value, 10) || 600,
             guard_redirect: document.getElementById('s-guard').value === '1',
             guard_max_hops: parseInt(document.getElementById('s-guard-hops').value, 10) || 5,
             shield_page: document.getElementById('s-shield-page').value,
@@ -439,13 +446,17 @@
 
     if (C.detailTab === 'origin-routes') {
       const routes = (await C.api('/domains/' + id + '/origin-routes')).routes || [];
-      box.innerHTML = '<div class="panel"><div class="panel-title">分路径回源（按优先级匹配，命中第一条生效）</div>' +
+      box.innerHTML = '<div class="panel"><div class="panel-title">分路径回源（按优先级从高到低，命中第一条生效）</div>' +
+        '<div class="sub" style="margin-bottom:10px">匹配客户端请求的 URL Path（不含 Query）。前缀匹配带路径边界：/api 匹配 /api 与 /api/...，不匹配 /apix；也支持 regex:^/api(?:/|$) 形式。</div>' +
         '<form id="or-form" class="form-row">' +
-        '<div class="field"><label>路径匹配</label><input id="or-path" placeholder="/api/ 或 regex:..." required></div>' +
+        '<div class="field"><label>路径匹配（前缀或正则）</label><input id="or-path" placeholder="/api 或 regex:^/api(?:/|$)" required>' +
+        '<div class="hint">前缀必须从 / 开始；命中前缀后的剩余路径会用于拼接回源路径。</div></div>' +
         '<div class="field"><label>回源地址（留空用默认源站）</label><input id="or-origin" placeholder="https://api.example.com">' +
-        '<div class="hint">需以 http:// 或 https:// 开头；域名的「HTTPS 回源忽略证书」对分路径源站同样生效。</div></div>' +
-        '<div class="field"><label>回源 Host</label><input id="or-host" placeholder="api.example.com"></div>' +
-        '<div class="field"><label>回源路径（{path} 为原路径）</label><input id="or-rewrite" placeholder="/v1{path}"></div>' +
+        '<div class="hint">使用该地址的 scheme://host[:port]；域名的「HTTPS 回源忽略证书」对分路径源站同样生效。</div></div>' +
+        '<div class="field"><label>回源 Host</label><input id="or-host" placeholder="api.example.com">' +
+        '<div class="hint">留空时使用访问者访问的 Host。</div></div>' +
+        '<div class="field"><label>回源路径前缀</label><input id="or-rewrite" placeholder="/api">' +
+        '<div class="hint">按前缀映射拼接：请求 /api/a.png、匹配 /api、回源路径填 /api，则回源为 /api/a.png；Query 原样保留。仍兼容 {path} 表示完整原始路径。</div></div>' +
         '<div class="field"><label>优先级</label><input id="or-priority" type="number" value="0"></div>' +
         '<button class="btn primary" type="submit">添加</button></form>' +
         (routes.length ? '<table style="margin-top:14px"><thead><tr><th>路径</th><th>回源地址</th><th>Host</th><th>路径重写</th><th>优先级</th><th>操作</th></tr></thead><tbody>' +
@@ -455,9 +466,16 @@
           '</tbody></table>' : '<div class="empty">暂无分路径回源规则</div>') + '</div>';
       document.getElementById('or-form').addEventListener('submit', async (e) => {
         e.preventDefault();
+        const pattern = document.getElementById('or-path').value.trim();
+        if (pattern.startsWith('regex:')) {
+          try { new RegExp(pattern.slice(6)); }
+          catch (err) { C.toast('正则表达式无效：' + err.message, true); return; }
+        } else if (!pattern.startsWith('/')) {
+          C.toast('前缀匹配必须从 / 开始', true); return;
+        }
         try {
           await C.api('/domains/' + id + '/origin-routes', { method: 'POST', body: {
-            path_pattern: document.getElementById('or-path').value.trim(),
+            path_pattern: pattern,
             origin: document.getElementById('or-origin').value.trim(),
             host_rewrite: document.getElementById('or-host').value.trim(),
             path_rewrite: document.getElementById('or-rewrite').value.trim(),
@@ -470,6 +488,84 @@
         if (!confirm('删除该回源规则？')) return;
         try { await C.api('/origin-routes/' + b.dataset.delRoute, { method: 'DELETE' }); await C.renderDomainModal(); }
         catch (err) { C.toast(err.message, true); }
+      });
+      return;
+    }
+
+    if (C.detailTab === 'redirects') {
+      const rules = (await C.api('/domains/' + id + '/redirects')).redirects || [];
+      const wildcard = domain.name.startsWith('*.');
+      const base = (wildcard ? domain.name.slice(2) : domain.name).toLowerCase();
+      const domainHint = wildcard
+        ? '只能填写站点 ' + domain.name + ' 范围内的具体子域名，例如 sub.' + base
+        : '单域名站点只能填写站点域名 ' + domain.name;
+      const typeLabel = t => t === 'url' ? 'URL' : '域名';
+      box.innerHTML = '<div class="panel"><div class="panel-title">重定向（按添加顺序匹配第一条）</div>' +
+        '<form id="rd-form" class="form-row">' +
+        '<div class="field"><label>匹配规则</label>' + C.optSel('rd-type', [['domain', '域名'], ['url', 'URL']], 'domain') + '</div>' +
+        '<div class="field"><label>匹配内容</label><input id="rd-value" required placeholder="' + C.esc(domain.name) + '">' +
+        '<div class="hint" id="rd-hint">' + C.esc(domainHint) + '</div></div>' +
+        '<div class="field"><label>跳转地址</label><input id="rd-target" required placeholder="https://www.example.com/new"></div>' +
+        '<div class="field"><label>跳转方式</label>' + C.optSel('rd-status', [['301', '301 永久重定向'], ['302', '302 临时重定向']], '302') + '</div>' +
+        '<div class="field"><label>保留 URL 参数</label>' + C.boolSel('rd-keep', true) + '</div>' +
+        '<button class="btn primary" type="submit">添加重定向</button></form>' +
+        (rules.length ? '<table style="margin-top:14px"><thead><tr><th>匹配规则</th><th>匹配内容</th><th>跳转地址</th><th>方式</th><th>保留参数</th><th>操作</th></tr></thead><tbody>' +
+          rules.map(rule => '<tr><td>' + C.esc(typeLabel(rule.match_type)) + '</td><td class="mono">' + C.esc(rule.match_value) +
+            '</td><td class="mono">' + C.esc(rule.target_url) + '</td><td>' + rule.status_code + '</td><td>' +
+            (rule.keep_query ? '<span class="tag green">是</span>' : '<span class="tag gray">否</span>') +
+            '</td><td><button class="btn sm danger" data-del-redirect="' + rule.id + '">删除</button></td></tr>').join('') +
+          '</tbody></table>' : '<div class="empty">暂无重定向规则</div>') + '</div>';
+
+      const typeSel = document.getElementById('rd-type');
+      const valueInput = document.getElementById('rd-value');
+      const hint = document.getElementById('rd-hint');
+      const syncRedirectForm = () => {
+        if (typeSel.value === 'url') {
+          valueInput.placeholder = '/old 或 /old/*';
+          hint.textContent = '按 URL 路径匹配，支持 * 通配符；查询参数不参与匹配。';
+        } else {
+          valueInput.placeholder = wildcard ? 'sub.' + base : domain.name;
+          hint.textContent = domainHint;
+        }
+      };
+      typeSel.onchange = syncRedirectForm;
+      syncRedirectForm();
+
+      document.getElementById('rd-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const matchType = typeSel.value;
+        const matchValue = valueInput.value.trim();
+        const target = document.getElementById('rd-target').value.trim();
+        const status = parseInt(document.getElementById('rd-status').value, 10) === 301 ? 301 : 302;
+        const keepQuery = document.getElementById('rd-keep').value === '1';
+        if (!matchValue) { C.toast('请填写匹配内容', true); return; }
+        if (!target) { C.toast('请填写跳转地址', true); return; }
+        if (matchType === 'domain') {
+          const host = matchValue.toLowerCase().replace(/\.$/, '');
+          if (host.includes('://') || /[\/\s]/.test(host) || host.startsWith('.') || host.includes('..')) {
+            C.toast('域名匹配只能填写有效主机名', true); return;
+          }
+          const valid = wildcard
+            ? host.length > base.length && host.endsWith('.' + base)
+            : host === domain.name.toLowerCase();
+          if (!valid) { C.toast(domainHint, true); return; }
+        } else if (!matchValue.startsWith('/') && !/^https?:\/\//i.test(matchValue)) {
+          C.toast('URL 匹配必须以 / 开头，或填写完整的 http(s) URL', true); return;
+        }
+        try {
+          await C.api('/domains/' + id + '/redirects', { method: 'POST', body: {
+            match_type: matchType, match_value: matchValue, target_url: target,
+            status_code: status, keep_query: keepQuery,
+          }});
+          C.toast('重定向规则已添加'); await C.renderDomainModal();
+        } catch (err) { C.toast(err.message, true); }
+      });
+      box.querySelectorAll('[data-del-redirect]').forEach(b => b.onclick = async () => {
+        if (!confirm('删除该重定向规则？')) return;
+        try {
+          await C.api('/redirects/' + b.dataset.delRedirect, { method: 'DELETE' });
+          C.toast('重定向规则已删除'); await C.renderDomainModal();
+        } catch (err) { C.toast(err.message, true); }
       });
       return;
     }

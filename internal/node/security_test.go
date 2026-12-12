@@ -92,7 +92,7 @@ func TestShieldCustomPageServed(t *testing.T) {
 	h, _, _, _ := newGuardedHandler(t, st)
 
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://static.test/page", nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://static.test/page", nil))
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("应被盾拦截，实际 %d", rec.Code)
 	}

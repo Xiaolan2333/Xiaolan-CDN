@@ -56,7 +56,7 @@ func (s *Store) CreateUser(ctx context.Context, username, password, role string)
 
 // ListUsers 返回全部用户。
 func (s *Store) ListUsers(ctx context.Context) ([]model.User, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, username, role, balance, created_at FROM sys_users ORDER BY id`)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, username, role, balance_cents, created_at FROM sys_users ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -64,9 +64,11 @@ func (s *Store) ListUsers(ctx context.Context) ([]model.User, error) {
 	var out []model.User
 	for rows.Next() {
 		var u model.User
-		if err := rows.Scan(&u.ID, &u.Username, &u.Role, &u.Balance, &u.CreatedAt); err != nil {
+		var balanceCents int64
+		if err := rows.Scan(&u.ID, &u.Username, &u.Role, &balanceCents, &u.CreatedAt); err != nil {
 			return nil, err
 		}
+		u.Balance = model.Money(balanceCents)
 		out = append(out, u)
 	}
 	return out, rows.Err()
@@ -74,18 +76,20 @@ func (s *Store) ListUsers(ctx context.Context) ([]model.User, error) {
 
 func scanUser(s scanner) (storedUser, error) {
 	var u storedUser
-	err := s.Scan(&u.ID, &u.Username, &u.Role, &u.PasswordHash, &u.Balance, &u.CreatedAt)
+	var balanceCents int64
+	err := s.Scan(&u.ID, &u.Username, &u.Role, &u.PasswordHash, &balanceCents, &u.CreatedAt)
+	u.Balance = model.Money(balanceCents)
 	return u, err
 }
 
 // GetUserByUsername 按账号查询用户。
 func (s *Store) GetUserByUsername(ctx context.Context, username string) (storedUser, error) {
-	return scanUser(s.db.QueryRowContext(ctx, `SELECT id, username, role, password_hash, balance, created_at FROM sys_users WHERE username=?`, username))
+	return scanUser(s.db.QueryRowContext(ctx, `SELECT id, username, role, password_hash, balance_cents, created_at FROM sys_users WHERE username=?`, username))
 }
 
 // GetUserByID 按 ID 查询用户。
 func (s *Store) GetUserByID(ctx context.Context, id int64) (storedUser, error) {
-	return scanUser(s.db.QueryRowContext(ctx, `SELECT id, username, role, password_hash, balance, created_at FROM sys_users WHERE id=?`, id))
+	return scanUser(s.db.QueryRowContext(ctx, `SELECT id, username, role, password_hash, balance_cents, created_at FROM sys_users WHERE id=?`, id))
 }
 
 // UpdateUser 更新用户账号、角色与可选密码。

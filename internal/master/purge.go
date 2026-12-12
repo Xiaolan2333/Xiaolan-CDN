@@ -16,6 +16,12 @@ import (
 
 const maxPurgeAttempts = 3
 
+// pushBatchComplete 只有全部目标节点都推送成功时才认为批量任务完成。
+// 部分成功必须继续重试，不能把仍有旧缓存的节点静默留在后面。
+func pushBatchComplete(attempted, sent int, errs []string) bool {
+	return attempted > 0 && sent == attempted && len(errs) == 0
+}
+
 // pushAddr 返回向节点推送管理命令应使用的地址。
 // 管理面拆到独立端口时用 AdminAddress，否则回退到数据面地址。
 func pushAddr(node model.Node) string {
@@ -105,10 +111,13 @@ func (s *Server) runPurgeOnce(ctx context.Context) {
 		var wg sync.WaitGroup
 		for _, node := range nodes {
 			target := pushAddr(node)
+			attempted++
 			if target == "" || node.Token == "" {
+				mu.Lock()
+				errs = append(errs, fmt.Sprintf("%s: 缺少管理面地址或令牌", node.Name))
+				mu.Unlock()
 				continue
 			}
-			attempted++
 			wg.Add(1)
 			go func(node model.Node, target string) {
 				defer wg.Done()
@@ -128,27 +137,19 @@ func (s *Server) runPurgeOnce(ctx context.Context) {
 		if attempted == 0 {
 			continue
 		}
-		if sent > 0 && len(errs) == 0 {
+		if pushBatchComplete(attempted, sent, errs) {
 			if err := s.store.FinishPurge(ctx, task.ID, true, ""); err != nil {
 				s.log.Printf("完成刷新任务失败: %v", err)
 			}
 			s.log.Printf("刷新任务 %d 已完成: %s%s", task.ID, task.Domain, task.Path)
 			continue
 		}
-		// 部分节点失败但至少有一个成功：任务视为完成，仅在日志中记录失败节点。
-		// 否则一个长期离线的节点会让所有刷新任务反复重试并最终标记失败。
-		if sent > 0 {
-			sort.Strings(errs)
-			msg := strings.Join(errs, "; ")
-			if err := s.store.FinishPurge(ctx, task.ID, true, msg); err != nil {
-				s.log.Printf("完成刷新任务失败: %v", err)
-			}
-			s.log.Printf("刷新任务 %d 部分完成（%d 个节点成功，失败: %s）: %s%s",
-				task.ID, sent, msg, task.Domain, task.Path)
-			continue
-		}
+		// 只有全部目标节点成功才算完成；部分成功必须继续重试，
+		// 否则未刷新成功的节点会长期保留旧缓存，而面板却显示任务已完成。
 		sort.Strings(errs)
-		msg := strings.Join(errs, "; ")
+		msg := fmt.Sprintf("成功 %d/%d 个节点: %s", sent, attempted, strings.Join(errs, "; "))
+		s.log.Printf("刷新任务 %d 未完全成功（%d/%d 个节点）: %s%s；%s",
+			task.ID, sent, attempted, task.Domain, task.Path, msg)
 		if err := s.store.AttemptPurge(ctx, task.ID, msg); err != nil {
 			s.log.Printf("更新刷新任务失败: %v", err)
 		}
@@ -165,7 +166,7 @@ func (s *Server) pushPurge(ctx context.Context, adminAddr, token, domain, path s
 	if err != nil {
 		return err
 	}
-	url := "http://" + strings.TrimPrefix(adminAddr, "http://") + "/_admin/purge"
+	url := normalizeNodeAddr(adminAddr) + "/_admin/purge"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return err

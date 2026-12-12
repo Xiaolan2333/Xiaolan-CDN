@@ -298,8 +298,13 @@ func (c *huaweiDNSClient) sendOnce(ctx context.Context, method, rawURL, host str
 	}
 	defer resp.Body.Close()
 	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	// LimitReader 只读取前 4MB；继续丢弃剩余响应体，确保连接可被 Transport 复用。
+	_, drainErr := io.Copy(io.Discard, resp.Body)
 	if readErr != nil && len(raw) == 0 {
 		return resp.StatusCode, nil, resp.Header.Get("X-Request-Id"), readErr
+	}
+	if drainErr != nil && len(raw) == 0 {
+		return resp.StatusCode, nil, resp.Header.Get("X-Request-Id"), drainErr
 	}
 	return resp.StatusCode, raw, resp.Header.Get("X-Request-Id"), nil
 }

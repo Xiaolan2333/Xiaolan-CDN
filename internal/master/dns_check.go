@@ -70,6 +70,8 @@ func httpPing(ctx context.Context, target, path string, timeout time.Duration) e
 	return nil
 }
 
+// icmpPing 发送 ICMP Echo 请求。该能力通常需要 root/CAP_NET_RAW；
+// 普通用户部署请优先使用 TCP 或 HTTP 检测方式，详见 docs/dns-failover.md。
 func icmpPing(host string, timeout time.Duration, seq int) error {
 	ipAddr, err := net.ResolveIPAddr("ip4", host)
 	if err != nil {
@@ -77,7 +79,7 @@ func icmpPing(host string, timeout time.Duration, seq int) error {
 	}
 	conn, err := icmp.ListenPacket("udp4", "0.0.0.0")
 	if err != nil {
-		return err
+		return fmt.Errorf("ICMP 检测不可用（通常需要 root 或 CAP_NET_RAW，建议改用 TCP/HTTP 检测）: %w", err)
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(timeout))

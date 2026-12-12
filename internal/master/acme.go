@@ -241,12 +241,9 @@ func (s *Server) issueCertificate(ctx context.Context, domain model.Domain) erro
 		}
 		// 挑战应答必须立刻下发到节点，否则 CA 来校验时节点上还没有这个 token，
 		// 校验会直接失败（表现为 Let's Encrypt 订单 invalid、ZeroSSL 一直等待）。
-		if err := s.store.SaveChallenge(ctx, chal.Token, response, 30*time.Minute); err != nil {
-			return err
-		}
-		// 关键：递增配置版本，让主控下一轮轮询把新挑战推给所有节点。
-		// 之前只写库不递增版本，节点沿用旧快照，CA 拿到的是 404。
-		if _, err := s.store.BumpConfigVersion(ctx); err != nil {
+		// 挑战保存与配置版本递增必须在同一事务内完成，否则可能出现
+		// 挑战已入库但节点收不到新快照的窗口。
+		if err := s.store.SaveChallengeAndBumpConfigVersion(ctx, chal.Token, response, 30*time.Minute); err != nil {
 			return fmt.Errorf("下发 ACME 挑战失败: %w", err)
 		}
 		if err := s.waitChallengeReachable(ctx, domain.Name, chal.Token, response); err != nil {
@@ -575,7 +572,11 @@ func pushFailureError(errs []string) error {
 // 期间每轮主动推送一次（不等 5 秒的轮询周期），推送失败会成为最终错误的
 // 直接原因，而不是让用户面对一个看不出线索的 404。
 func (s *Server) waitChallengeReachable(ctx context.Context, domain, token, want string) error {
-	nodes, err := s.store.ListNodes(ctx, false)
+	// 独立超时：即使调用方 Context 没有截止时间，也不能让节点不可达、
+	// 数据库查询或管理面推送把整个签发流程无限期挂住。
+	probeCtx, cancel := context.WithTimeout(ctx, 75*time.Second)
+	defer cancel()
+	nodes, err := s.store.ListNodes(probeCtx, false)
 	if err != nil {
 		return fmt.Errorf("查询节点失败: %w", err)
 	}
@@ -583,7 +584,7 @@ func (s *Server) waitChallengeReachable(ctx context.Context, domain, token, want
 		return errors.New("没有可用的边缘节点，无法完成 HTTP-01 校验；请先添加并上线节点")
 	}
 	pusher := func() (int, []string) {
-		snap, err := s.currentSnapshot(ctx)
+		snap, err := s.currentSnapshot(probeCtx)
 		if err != nil {
 			return 0, []string{"生成配置快照失败: " + err.Error()}
 		}
@@ -606,7 +607,7 @@ func (s *Server) waitChallengeReachable(ctx context.Context, domain, token, want
 			if strings.TrimSpace(addr) == "" || n.Token == "" {
 				continue
 			}
-			if err := s.pushNodeConfig(ctx, normalizeNodeAddr(addr), n.Token, snap); err != nil {
+			if err := s.pushNodeConfig(probeCtx, normalizeNodeAddr(addr), n.Token, snap); err != nil {
 				errs = append(errs, fmt.Sprintf("节点 %s（%s）: %v", n.Name, addr, err))
 				continue
 			}
@@ -625,7 +626,7 @@ func (s *Server) waitChallengeReachable(ctx context.Context, domain, token, want
 			targets = append(targets, challengeTarget{addr: base, name: n.Name})
 		}
 	}
-	return s.checkChallengeTargetsWithTimeout(ctx, domain, token, want, targets, pusher, 60*time.Second)
+	return s.checkChallengeTargetsWithTimeout(probeCtx, domain, token, want, targets, pusher, 60*time.Second)
 }
 
 // describeACMEError 把 ACME 库里含义模糊的错误翻译成可操作的说明。

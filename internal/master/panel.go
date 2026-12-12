@@ -93,6 +93,8 @@ func (s *Server) startPanelServer() (*http.Server, error) {
 		srv.TLSConfig = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
 	}
 	go func() {
+		// Serve/ServeTLS 返回后统一关闭监听器；包括 TLS 握手配置错误等异常退出路径。
+		defer ln.Close()
 		var err error
 		if srv.TLSConfig != nil {
 			s.log.Printf("Web 控制台已启动（HTTPS）: https://%s%s/", pc.Addr, pc.Path)

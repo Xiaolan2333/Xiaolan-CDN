@@ -21,6 +21,7 @@ func TestValidateOriginRouteInput(t *testing.T) {
 		{"合法 HTTP 源站", model.OriginRoute{PathPattern: "/api", Origin: "http://127.0.0.1:9000"}, ""},
 		{"留空回退默认源站", model.OriginRoute{PathPattern: "/api", Origin: ""}, ""},
 		{"缺协议", model.OriginRoute{PathPattern: "/api", Origin: "api.example.com"}, "http"},
+		{"回源地址带路径", model.OriginRoute{PathPattern: "/api", Origin: "https://api.example.com/base"}, "scheme://host"},
 		{"路径匹配为空", model.OriginRoute{PathPattern: "  ", Origin: "http://x.com"}, "路径匹配"},
 		{"Host 带协议", model.OriginRoute{PathPattern: "/api", HostRewrite: "https://x.com"}, "回源 Host"},
 		{"Host 带路径", model.OriginRoute{PathPattern: "/api", HostRewrite: "x.com/api"}, "回源 Host"},

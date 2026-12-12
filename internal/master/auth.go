@@ -191,8 +191,13 @@ func (s *Server) currentUser(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 	u, ok := userFrom(r)
-	if !ok || u.IsAdmin() && u.ID == 0 {
+	if !ok {
 		forbidden(w)
+		return
+	}
+	// 内置管理员由 admin_token 登录，没有数据库密码字段，因此不支持此接口改密。
+	if u.IsAdmin() && u.ID == 0 {
+		writeErr(w, http.StatusForbidden, "内置管理员令牌不支持修改密码；请创建普通管理员账号后使用账号密码登录")
 		return
 	}
 	var req struct {

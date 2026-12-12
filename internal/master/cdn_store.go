@@ -31,7 +31,7 @@ func normalizeSettings(st *model.DomainSettings) {
 		st.StaleWindowSec = 86400
 	}
 	if st.FiveSecondTTLSec <= 0 {
-		st.FiveSecondTTLSec = 1800
+		st.FiveSecondTTLSec = 600
 	}
 	if st.GuardMaxHops <= 0 {
 		st.GuardMaxHops = 5
@@ -61,12 +61,12 @@ func scanSettings(s scanner) (model.DomainSettings, error) {
 	var st model.DomainSettings
 	var errPage, respHdr, reqHdr, shieldPage sql.NullString
 	err := s.Scan(&st.BrowserTTL, &st.StatusTTL, &st.CacheKeyQuery, &st.CacheKeyCase,
-		&st.CachePrefetchSec, &st.StaleEnabled, &st.StaleWindowSec,
+		&st.CachePrefetchSec, &st.Passthrough, &st.StaleEnabled, &st.StaleWindowSec,
 		&st.FiveSecondShield, &st.FiveSecondTTLSec, &shieldPage,
 		&st.GuardRedirect, &st.GuardMaxHops, &st.ForceHTTPS, &st.ForceHTTPSStatus,
 		&st.HSTS, &st.HSTSMaxAgeDays, &st.HSTSMaxAge, &st.TLSVersions,
 		&st.Gzip, &st.HostRewrite, &st.FollowRedirect, &st.OriginParams,
-		&errPage, &respHdr, &reqHdr, &st.GeoHeader, &st.AccessLog,
+		&errPage, &respHdr, &reqHdr, &st.AccessLog,
 		&st.Paused, &st.TrafficLimitBytes, &st.HTTP2, &st.HTTP3, &st.HTTP2Origin,
 		&st.OriginInsecure, &st.OCSPStapling, &st.L2Enabled, &st.L2NodeID)
 	st.CustomErrorPage = errPage.String
@@ -78,11 +78,11 @@ func scanSettings(s scanner) (model.DomainSettings, error) {
 }
 
 const settingsColumns = `browser_ttl, status_ttl, cache_key_query, cache_key_case,
-	cache_prefetch_sec, stale_enabled, stale_window_sec, five_second_shield, five_second_ttl_sec,
+	cache_prefetch_sec, passthrough, stale_enabled, stale_window_sec, five_second_shield, five_second_ttl_sec,
 	shield_page, guard_redirect, guard_max_hops, force_https, force_https_status,
 	hsts, hsts_max_age_days, hsts_max_age, tls_versions, gzip, host_rewrite,
 	follow_redirect, origin_params, custom_error_page, response_headers,
-	request_headers, geo_header, access_log, paused, traffic_limit_bytes,
+	request_headers, access_log, paused, traffic_limit_bytes,
 	http2, http3, http2_origin, origin_insecure, ocsp_stapling, l2_enabled, l2_node_id`
 
 // settingsInsertPlaceholders 返回 domain_id + settingsColumns 对应的占位符串。
@@ -103,12 +103,12 @@ func (s *Store) loadEdgeConfig(ctx context.Context, byID map[int64]*model.Domain
 		var st model.DomainSettings
 		var errPage, respHdr, reqHdr, shieldPage sql.NullString
 		if err := settingRows.Scan(&domainID, &st.BrowserTTL, &st.StatusTTL, &st.CacheKeyQuery,
-			&st.CacheKeyCase, &st.CachePrefetchSec, &st.StaleEnabled, &st.StaleWindowSec,
+			&st.CacheKeyCase, &st.CachePrefetchSec, &st.Passthrough, &st.StaleEnabled, &st.StaleWindowSec,
 			&st.FiveSecondShield, &st.FiveSecondTTLSec, &shieldPage,
 			&st.GuardRedirect, &st.GuardMaxHops, &st.ForceHTTPS, &st.ForceHTTPSStatus,
 			&st.HSTS, &st.HSTSMaxAgeDays, &st.HSTSMaxAge, &st.TLSVersions, &st.Gzip,
 			&st.HostRewrite, &st.FollowRedirect, &st.OriginParams,
-			&errPage, &respHdr, &reqHdr, &st.GeoHeader, &st.AccessLog,
+			&errPage, &respHdr, &reqHdr, &st.AccessLog,
 			&st.Paused, &st.TrafficLimitBytes, &st.HTTP2, &st.HTTP3, &st.HTTP2Origin,
 			&st.OriginInsecure, &st.OCSPStapling, &st.L2Enabled, &st.L2NodeID); err != nil {
 			return err
@@ -210,7 +210,28 @@ func (s *Store) loadEdgeConfig(ctx context.Context, byID map[int64]*model.Domain
 			d.OriginRoutes = append(d.OriginRoutes, r)
 		}
 	}
-	return routeRows.Err()
+	if err := routeRows.Err(); err != nil {
+		return err
+	}
+
+	redirectRows, err := s.db.QueryContext(ctx, `SELECT id, domain_id, match_type, match_value,
+		target_url, status_code, keep_query, enabled FROM cdn_redirect_rules WHERE enabled=1
+		ORDER BY domain_id, id ASC`)
+	if err != nil {
+		return err
+	}
+	defer redirectRows.Close()
+	for redirectRows.Next() {
+		var r model.RedirectRule
+		if err := redirectRows.Scan(&r.ID, &r.DomainID, &r.MatchType, &r.MatchValue,
+			&r.TargetURL, &r.StatusCode, &r.KeepQuery, &r.Enabled); err != nil {
+			return err
+		}
+		if d, ok := byID[r.DomainID]; ok {
+			d.RedirectRules = append(d.RedirectRules, r)
+		}
+	}
+	return redirectRows.Err()
 }
 
 // GetSettings 返回域名设置，未配置时返回默认值。
@@ -230,7 +251,7 @@ func settingsUpsertQuery() string {
 		ON DUPLICATE KEY UPDATE
 		browser_ttl=VALUES(browser_ttl), status_ttl=VALUES(status_ttl),
 		cache_key_query=VALUES(cache_key_query), cache_key_case=VALUES(cache_key_case),
-		cache_prefetch_sec=VALUES(cache_prefetch_sec),
+		cache_prefetch_sec=VALUES(cache_prefetch_sec), passthrough=VALUES(passthrough),
 		stale_enabled=VALUES(stale_enabled), stale_window_sec=VALUES(stale_window_sec),
 		five_second_shield=VALUES(five_second_shield), five_second_ttl_sec=VALUES(five_second_ttl_sec),
 		shield_page=VALUES(shield_page),
@@ -241,7 +262,7 @@ func settingsUpsertQuery() string {
 		gzip=VALUES(gzip), host_rewrite=VALUES(host_rewrite), follow_redirect=VALUES(follow_redirect),
 		origin_params=VALUES(origin_params),
 		custom_error_page=VALUES(custom_error_page), response_headers=VALUES(response_headers),
-		request_headers=VALUES(request_headers), geo_header=VALUES(geo_header), access_log=VALUES(access_log),
+		request_headers=VALUES(request_headers), access_log=VALUES(access_log),
 		paused=VALUES(paused), traffic_limit_bytes=VALUES(traffic_limit_bytes),
 		http2=VALUES(http2), http3=VALUES(http3), http2_origin=VALUES(http2_origin),
 		origin_insecure=VALUES(origin_insecure),
@@ -253,12 +274,12 @@ func settingsUpsertQuery() string {
 func settingsArgs(domainID int64, st model.DomainSettings, respRaw, reqRaw []byte) []any {
 	return []any{
 		domainID, st.BrowserTTL, st.StatusTTL, st.CacheKeyQuery, st.CacheKeyCase,
-		st.CachePrefetchSec, st.StaleEnabled, st.StaleWindowSec,
+		st.CachePrefetchSec, st.Passthrough, st.StaleEnabled, st.StaleWindowSec,
 		st.FiveSecondShield, st.FiveSecondTTLSec, nullString(st.ShieldPage),
 		st.GuardRedirect, st.GuardMaxHops, st.ForceHTTPS, st.ForceHTTPSStatus,
 		st.HSTS, st.HSTSMaxAgeDays, st.HSTSMaxAge, st.TLSVersions, st.Gzip,
 		st.HostRewrite, st.FollowRedirect, st.OriginParams,
-		nullString(st.CustomErrorPage), string(respRaw), string(reqRaw), st.GeoHeader, st.AccessLog,
+		nullString(st.CustomErrorPage), string(respRaw), string(reqRaw), st.AccessLog,
 		st.Paused, st.TrafficLimitBytes, st.HTTP2, st.HTTP3, st.HTTP2Origin,
 		st.OriginInsecure, st.OCSPStapling, st.L2Enabled, st.L2NodeID,
 	}
