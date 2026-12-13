@@ -38,6 +38,16 @@ apt update && apt install wget -y && wget https://github.com/Xiaolan2333/Xiaolan
 apt update && apt install wget -y && wget https://github.com/Xiaolan2333/Xiaolan-CDN/releases/download/Xiaolan-CDN-V0.2.1/Xiaolan-CDN-Node-V0.2.1-Install.sh && bash Xiaolan-CDN-Node-V0.2.1-Install.sh
 ```
 
+#### 开启BBR拥塞控制算法（可选）
+
+* 仅支持**基于KVM虚拟化使用官方编译内核的Debian 13系统的云服务器**
+
+在服务器上执行：
+
+```Bash
+wget https://github.com/Xiaolan2333/Xiaolan-CDN/releases/download/Enable-BBR/Enable-BBR.sh && bash Enable-BBR.sh
+```
+
 ### 从源码运行
 
 * 以**Debian**操作系统安装作为示例
